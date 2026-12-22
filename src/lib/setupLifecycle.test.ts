@@ -316,3 +316,194 @@ test('cross-tier non-overlap guard blocks overlapping same-direction setup in an
   assert.equal(r.events[0].tier, 'medium');
   assert.equal(mgr.getActive('high'), null);
 });
+
+test('rejects candidate whose live price or confirmClose is already past TP1 without entry (17:03 ghost-setup bug)', () => {
+  const mgr = new SetupLifecycleManager();
+  const t0 = 1_797_930_180_000;
+  // Exact production scenario: SELL zone 3604.58-3607.58, TP1 3599.58, confirmClose 3599.19, livePrice 3599.25
+  const sPastTp1 = makeSetup({
+    tier: 'high',
+    direction: 'SELL',
+    level: makeLevel(3604.58, 'SELL', 'M5', t0 - 600_000),
+    confirmTime: t0 - 60_000,
+    confirmCloseTime: t0,
+    confirmClose: 3599.19,
+    zoneBottom: 3604.58,
+    zoneTop: 3607.58,
+    entryPrice: 3604.58,
+    slPrice: 3609.58,
+    tp1Price: 3599.58,
+    tp2Price: 3594.58,
+    tp3Price: 3589.58,
+  });
+
+  const r = mgr.reconcile(makeScan({ high: sPastTp1 }, 3599.25), { price: 3599.25 }, t0 + 1000);
+  assert.equal(r.events.length, 0); // MUST NOT fire ghost NEW_SETUP alert!
+  assert.equal(mgr.getActive('high'), null);
+  assert.equal(r.scan.tiers.high.setup, null);
+});
+
+test('global single-active-setup lock blocks ALL other tiers even when levels are >$3 apart', () => {
+  const mgr = new SetupLifecycleManager();
+  const t0 = 1_797_930_000_000;
+  const sLow = makeSetup({
+    tier: 'low',
+    direction: 'SELL',
+    level: makeLevel(3612.0, 'SELL', 'H1', t0 - 3_600_000),
+    confirmTime: t0 - 900_000,
+    confirmCloseTime: t0,
+    confirmClose: 3610.5,
+  });
+  const sMedFar = makeSetup({
+    tier: 'medium',
+    direction: 'SELL',
+    level: makeLevel(3600.0, 'SELL', 'M15', t0 - 900_000),
+    confirmTime: t0 - 300_000,
+    confirmCloseTime: t0,
+    confirmClose: 3599.0,
+  });
+  const sHighFar = makeSetup({
+    tier: 'high',
+    direction: 'SELL',
+    level: makeLevel(3592.0, 'SELL', 'M5', t0 - 300_000),
+    confirmTime: t0 - 60_000,
+    confirmCloseTime: t0,
+    confirmClose: 3591.0,
+  });
+
+  // All 3 tiers present on same tick -> ONLY low locks; medium & high are held (zero overlap)
+  const r1 = mgr.reconcile(makeScan({ low: sLow, medium: sMedFar, high: sHighFar }, 3610.0), { price: 3610.0 }, t0 + 1000);
+  assert.equal(r1.events.length, 1);
+  assert.equal(r1.events[0].tier, 'low');
+  assert.ok(r1.scan.tiers.low.setup);
+  assert.equal(r1.scan.tiers.medium.setup, null);
+  assert.equal(r1.scan.tiers.high.setup, null);
+  assert.equal(mgr.getActive('medium'), null);
+  assert.equal(mgr.getActive('high'), null);
+
+  // overlayScan also guarantees zero overlap across all 3 tiers
+  const overlaid = mgr.overlayScan(makeScan({ low: sLow, medium: sMedFar, high: sHighFar }, 3610.0), 3610.0);
+  const activeCount = (['low', 'medium', 'high'] as RiskTier[]).filter((t) => overlaid.tiers[t].setup !== null).length;
+  assert.equal(activeCount, 1);
+});
+
+test('when HIGH is already locked, a later LOW candidate is held until HIGH hits TP3 or SL', () => {
+  const mgr = new SetupLifecycleManager();
+  const t0 = 1_797_930_000_000;
+  const sHigh = makeSetup({
+    tier: 'high',
+    direction: 'SELL',
+    level: makeLevel(3600.0, 'SELL', 'M5', t0 - 300_000),
+    confirmTime: t0 - 60_000,
+    confirmCloseTime: t0,
+    confirmClose: 3599.2,
+    inZone: true,
+  });
+  const sLowLater = makeSetup({
+    tier: 'low',
+    direction: 'SELL',
+    level: makeLevel(3612.0, 'SELL', 'H1', t0 - 3_600_000),
+    confirmTime: t0,
+    confirmCloseTime: t0 + 900_000,
+    confirmClose: 3610.5,
+  });
+
+  const r1 = mgr.reconcile(makeScan({ high: sHigh }, 3600.5), { price: 3600.5 }, t0 + 1000);
+  assert.equal(r1.events.length, 1);
+  assert.equal(r1.events[0].tier, 'high');
+
+  // While high is still running, low emits a candidate -> MUST be held!
+  const r2 = mgr.reconcile(makeScan({ low: sLowLater, high: null }, 3599.0), { price: 3599.0 }, t0 + 901_000);
+  assert.equal(r2.events.length, 0);
+  assert.equal(r2.scan.tiers.low.setup, null);
+  assert.equal(r2.scan.tiers.high.setup?.id, sHigh.id);
+});
+
+test('cross-tier post-resolution gate blocks pre-resolution candidates in OTHER tiers after SL', () => {
+  const mgr = new SetupLifecycleManager();
+  const t0 = 1_797_930_000_000;
+  const sMed = makeSetup({
+    tier: 'medium',
+    direction: 'SELL',
+    level: makeLevel(3599.53, 'SELL', 'M15', t0 - 900_000),
+    confirmTime: t0 - 300_000,
+    confirmCloseTime: t0,
+    confirmClose: 3598.5,
+    inZone: true,
+  });
+
+  mgr.reconcile(makeScan({ medium: sMed }, 3600.0), { price: 3600.0 }, t0 + 1000);
+  // Medium hits SL at t0 + 2000
+  const rSl = mgr.reconcile(makeScan({ medium: null }, 3605.0), { price: 3605.0 }, t0 + 2000);
+  assert.deepEqual(rSl.events.map((e) => e.type), ['HIT_SL']);
+
+  // High candidate whose candle closed BEFORE SL (confirmCloseTime <= t0 + 2000) is rejected
+  const sHighOld = makeSetup({
+    tier: 'high',
+    direction: 'SELL',
+    level: makeLevel(3608.0, 'SELL', 'M5', t0 - 300_000),
+    confirmTime: t0 - 60_000,
+    confirmCloseTime: t0 + 1000,
+    confirmClose: 3607.2,
+  });
+  const rOld = mgr.reconcile(makeScan({ high: sHighOld }, 3606.5), { price: 3606.5 }, t0 + 3000);
+  assert.equal(rOld.events.length, 0);
+  assert.equal(mgr.getActive('high'), null);
+});
+
+test('load() sanitizes legacy persisted files that had >1 active tier to keep only highest priority', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-legacy-'));
+  const file = path.join(tmpDir, 'tracked-setups.json');
+  try {
+    const t0 = 1_797_930_000_000;
+    const sLow = makeSetup({ tier: 'low', direction: 'SELL', confirmTime: t0 - 900_000, confirmCloseTime: t0 });
+    const sHigh = makeSetup({ tier: 'high', direction: 'SELL', confirmTime: t0 - 60_000, confirmCloseTime: t0 });
+    const mkTracked = (s: ThSetup) => ({
+      setup: s,
+      setupKey: `${s.tier}|SELL|${s.confirmTime}|3600`,
+      fuzzyKey: `${s.tier}|SELL|3600`,
+      tier: s.tier,
+      direction: s.direction,
+      levelPrice: s.level.price,
+      zoneTop: s.zoneTop,
+      zoneBottom: s.zoneBottom,
+      entryPrice: s.entryPrice,
+      slPrice: s.slPrice,
+      tp1Price: s.tp1Price,
+      tp2Price: s.tp2Price,
+      tp3Price: s.tp3Price,
+      confirmTime: s.confirmTime,
+      confirmCloseTime: s.confirmCloseTime,
+      lockedAt: t0,
+      entered: true,
+      filledAt: t0,
+      hitTp1: false,
+      hitTp1At: null,
+      hitTp2: false,
+      hitTp2At: null,
+      hitTp3: false,
+      hitTp3At: null,
+      hitSl: false,
+      hitSlAt: null,
+      lifecycleStatus: 'LOCKED_RUNNING',
+      notifiedEvents: ['NEW_SETUP'],
+    });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        active: { low: mkTracked(sLow), medium: null, high: mkTracked(sHigh) },
+        resolvedHistory: [],
+        lastResolvedAt: { low: null, medium: null, high: null },
+        emittedEventKeys: [],
+      })
+    );
+
+    const mgr = new SetupLifecycleManager({ storageFile: file });
+    assert.ok(mgr.getActive('low'));
+    assert.equal(mgr.getActive('medium'), null);
+    assert.equal(mgr.getActive('high'), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

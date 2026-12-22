@@ -1,16 +1,21 @@
 /**
  * Stateful Setup Lifecycle Manager for Trading Hours Live (XAUUSD).
  *
- * Prevents repeated alerts / flickering on already-running setups by locking
- * one active setup per risk tier (low / medium / high) until it resolves via
- * final TP (TP3 +150p), SL, or missed-entry (ran to TP1 without touching entry).
+ * Enforces a strict GLOBAL single-active-setup lock across all 3 risk tiers
+ * (priority: low -> medium -> high) so setups can NEVER overlap in time,
+ * price zone, SL-TP envelope, UI cards, chart, or Telegram/Web Push alerts.
+ *
+ * Once a setup is locked, it remains locked until it resolves via:
+ *   - HIT_TP3 (+150 pips -> unlocks)
+ *   - HIT_SL  (-> unlocks)
+ *   - MISSED  (price ran to TP1 without ever touching entry -> unlocks silently)
  *
  * Emits deduplicated lifecycle events:
  *   - NEW_SETUP
  *   - HIT_TP1 (+50 pips)
  *   - HIT_TP2 (+100 pips)
- *   - HIT_TP3 (+150 pips -> unlocks tier)
- *   - HIT_SL  (-> unlocks tier)
+ *   - HIT_TP3 (+150 pips -> unlocks)
+ *   - HIT_SL  (-> unlocks)
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -210,13 +215,18 @@ export class SetupLifecycleManager {
       const parsed = JSON.parse(fs.readFileSync(this.storageFile, 'utf8')) as Partial<PersistedState>;
       if (!parsed || typeof parsed !== 'object') return;
       if (parsed.active && typeof parsed.active === 'object') {
+        // Enforce single global active lock even if an older disk file had >1 active tier
+        let keptOne = false;
         for (const t of TIERS) {
           const item = parsed.active[t];
-          if (item && typeof item === 'object' && item.setup && typeof item.setupKey === 'string') {
+          if (!keptOne && item && typeof item === 'object' && item.setup && typeof item.setupKey === 'string') {
             this.active[t] = {
               ...item,
               notifiedEvents: Array.isArray(item.notifiedEvents) ? [...item.notifiedEvents] : [],
             };
+            keptOne = true;
+          } else {
+            this.active[t] = null;
           }
         }
       }
@@ -254,6 +264,15 @@ export class SetupLifecycleManager {
     } catch {
       // Keep running in memory if disk write fails
     }
+  }
+
+  private getGlobalLastResolvedAt(): number | null {
+    let maxTs: number | null = null;
+    for (const t of TIERS) {
+      const v = this.lastResolvedAt[t];
+      if (v !== null && (maxTs === null || v > maxTs)) maxTs = v;
+    }
+    return maxTs;
   }
 
   private recordEmitted(tracked: TrackedSetup, type: LifecycleEventType): string | null {
@@ -364,29 +383,59 @@ export class SetupLifecycleManager {
     return { ...tracked.setup };
   }
 
-  private checkCandidateRejection(candidate: ThSetup, tier: RiskTier): string | null {
-    // Only lock fresh ACTIVE or IN_ZONE setups (not already at TP1/TP2/TP3/INVALID)
+  private checkCandidateRejection(
+    candidate: ThSetup,
+    tier: RiskTier,
+    highRef: number,
+    lowRef: number
+  ): string | null {
+    // 1. Strict global single-active-setup lock: if ANY other tier is locked, hold all other tiers
+    const activeOther = this.getAnyActive();
+    if (activeOther && activeOther.tier !== tier) {
+      return `Ditahan — setup ${activeOther.setup.tierLabel} (${activeOther.direction} ${activeOther.zoneBottom.toFixed(2)}–${activeOther.zoneTop.toFixed(2)}) sedang dikunci sehingga TP3 / SL.`;
+    }
+
+    // 2. Only lock fresh ACTIVE or IN_ZONE setups (not already at TP1/TP2/TP3/INVALID)
     if (candidate.status !== 'ACTIVE' && candidate.status !== 'IN_ZONE') {
       return 'Setup sudah berjalan (' + candidate.status + ') — menunggu confirmation baru.';
     }
 
-    const setupKey = makeSetupKey(candidate);
-    const lastRes = this.lastResolvedAt[tier];
+    // 3. Pre-lock live price guard: NEVER lock a setup whose live price is already past SL or already past TP1 without entry
+    const dir = candidate.direction;
+    const alreadyPastSl = dir === 'SELL' ? highRef >= candidate.slPrice : lowRef <= candidate.slPrice;
+    if (alreadyPastSl) {
+      return 'Harga live sudah melepasi SL — setup diabaikan.';
+    }
 
-    // Strict post-resolution gate: new setup must have confirmed AFTER previous setup resolved
-    if (lastRes !== null && candidate.confirmCloseTime <= lastRes) {
+    const alreadyTouched =
+      candidate.inZone ||
+      candidate.statusLabel.includes('entry sudah disentuh') ||
+      (dir === 'SELL' ? highRef >= candidate.zoneBottom : lowRef <= candidate.zoneTop);
+    const alreadyPastTp1 =
+      dir === 'SELL'
+        ? lowRef <= candidate.tp1Price || candidate.confirmClose <= candidate.tp1Price
+        : highRef >= candidate.tp1Price || candidate.confirmClose >= candidate.tp1Price;
+    if (!alreadyTouched && alreadyPastTp1) {
+      return 'Harga sudah melepasi TP1 tanpa pullback ke zon entry — setup terlepas (jangan chase).';
+    }
+
+    const setupKey = makeSetupKey(candidate);
+
+    // 4. Strict global post-resolution gate: new setup must have confirmed AFTER the previous setup resolved
+    const globalLastRes = this.getGlobalLastResolvedAt();
+    if (globalLastRes !== null && candidate.confirmCloseTime <= globalLastRes) {
       return 'Setup terdahulu sudah selesai (TP/SL) — menunggu candle confirmation baru.';
     }
 
-    // Exact & fuzzy duplicate check against resolved history
+    // 5. Exact & cross-tier fuzzy duplicate check against resolved history
     for (const r of this.resolvedHistory) {
       if (r.id === candidate.id || r.setupKey === setupKey) {
         return 'Setup ini sudah pernah selesai (' + r.outcome + ') — diabaikan.';
       }
       if (
-        r.tier === tier &&
         r.direction === candidate.direction &&
-        Math.abs(r.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD &&
+        (Math.abs(r.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD ||
+          zonesOverlap(r.zoneTop, r.zoneBottom, candidate.zoneTop, candidate.zoneBottom)) &&
         (candidate.confirmTime <= r.resolvedAt ||
           Math.abs(candidate.confirmTime - r.confirmTime) <= FUZZY_TIME_WINDOW_MS)
       ) {
@@ -394,26 +443,13 @@ export class SetupLifecycleManager {
       }
     }
 
-    // Cross-tier non-overlap guard against currently locked setups
-    for (const otherTier of TIERS) {
-      if (otherTier === tier) continue;
-      const lockedOther = this.active[otherTier];
-      if (!lockedOther) continue;
-      if (
-        lockedOther.direction === candidate.direction &&
-        (Math.abs(lockedOther.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD ||
-          zonesOverlap(lockedOther.zoneTop, lockedOther.zoneBottom, candidate.zoneTop, candidate.zoneBottom))
-      ) {
-        return `Setup bertindih dengan ${lockedOther.setup.tierLabel} yang sedang dikunci.`;
-      }
-    }
-
     return null;
   }
 
   /**
-   * Reconcile a fresh stateless scan with the stateful per-tier lock.
-   * Returns a scan overlaid with the locked setups plus any deduplicated lifecycle events to notify.
+   * Reconcile a fresh stateless scan with the global single-active-setup lock.
+   * Pass 1: Update/resolve any currently locked setup first.
+   * Pass 2: Only if NO setup is locked across all tiers, lock at most ONE new candidate (low -> medium -> high).
    */
   reconcile(
     scan: ThScanResult,
@@ -437,44 +473,160 @@ export class SetupLifecycleManager {
       },
     };
 
+    const resolvedThisTick = new Set<RiskTier>();
+
+    // PASS 1: Process any currently locked setup(s)
     for (const tier of TIERS) {
       const locked = this.active[tier];
+      if (!locked) continue;
 
-      if (locked) {
-        const dir = locked.direction;
+      const dir = locked.direction;
 
-        // 1. Entry touch detection
-        if (!locked.entered) {
-          const touched = dir === 'SELL' ? highRef >= locked.zoneBottom : lowRef <= locked.zoneTop;
-          if (touched) {
-            locked.entered = true;
-            locked.filledAt = nowMs;
-            locked.lifecycleStatus = 'LOCKED_RUNNING';
-            changed = true;
+      // 1. Entry touch detection
+      if (!locked.entered) {
+        const touched = dir === 'SELL' ? highRef >= locked.zoneBottom : lowRef <= locked.zoneTop;
+        if (touched) {
+          locked.entered = true;
+          locked.filledAt = nowMs;
+          locked.lifecycleStatus = 'LOCKED_RUNNING';
+          changed = true;
+        }
+      }
+
+      // 2. SL check (highest priority safety rule; resolves & unlocks)
+      const slHit = dir === 'SELL' ? highRef >= locked.slPrice : lowRef <= locked.slPrice;
+      if (slHit) {
+        const reachedTp1 = locked.hitTp1;
+        const reachedTp2 = locked.hitTp2;
+        locked.hitSl = true;
+        locked.hitSlAt = nowMs;
+        locked.lifecycleStatus = 'HIT_SL';
+        locked.setup = {
+          ...locked.setup,
+          status: 'INVALID',
+          statusLabel: 'HIT SL 🛑 · Setup selesai',
+          locked: false,
+          lifecycleStatus: 'HIT_SL',
+          hitSl: true,
+        };
+
+        const dedupKey = this.recordEmitted(locked, 'HIT_SL');
+        if (dedupKey) {
+          events.push({
+            type: 'HIT_SL',
+            tier,
+            setupKey: locked.setupKey,
+            dedupKey,
+            setup: { ...locked.setup },
+            tracked: { ...locked },
+            triggerPrice: livePrice,
+            at: nowMs,
+            reachedTp1,
+            reachedTp2,
+          });
+        }
+
+        this.pushResolved(locked, 'HIT_SL', livePrice, nowMs);
+        this.active[tier] = null;
+        resolvedThisTick.add(tier);
+        changed = true;
+
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: 'HIT SL 🛑 · mencari setup baru',
+          reason: 'Setup terdahulu kena SL — menunggu confirmation baru.',
+        };
+        continue;
+      }
+
+      // 3. Missed check: ran straight to TP1 without ever touching entry zone -> unlock cleanly, no false TP win
+      const tp1Hit = dir === 'SELL' ? lowRef <= locked.tp1Price : highRef >= locked.tp1Price;
+      if (!locked.entered && tp1Hit) {
+        locked.lifecycleStatus = 'MISSED';
+        this.pushResolved(locked, 'MISSED', livePrice, nowMs);
+        this.active[tier] = null;
+        resolvedThisTick.add(tier);
+        changed = true;
+
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: 'Setup terlepas · mencari setup baru',
+          reason: 'Harga terus ke TP1 tanpa masuk zon entry — dibuka semula untuk setup baru.',
+        };
+        continue;
+      }
+
+      // 4. TP1 / TP2 / TP3 checks (only once entered)
+      if (locked.entered) {
+        if (!locked.hitTp1 && tp1Hit) {
+          locked.hitTp1 = true;
+          locked.hitTp1At = nowMs;
+          locked.lifecycleStatus = 'HIT_TP1';
+          changed = true;
+          const synced = this.syncVisualSetup(locked, livePrice);
+          const dedupKey = this.recordEmitted(locked, 'HIT_TP1');
+          if (dedupKey) {
+            events.push({
+              type: 'HIT_TP1',
+              tier,
+              setupKey: locked.setupKey,
+              dedupKey,
+              setup: synced,
+              tracked: { ...locked },
+              triggerPrice: livePrice,
+              at: nowMs,
+              reachedTp1: true,
+              reachedTp2: locked.hitTp2,
+            });
           }
         }
 
-        // 2. SL check (highest priority safety rule; resolves & unlocks tier)
-        const slHit = dir === 'SELL' ? highRef >= locked.slPrice : lowRef <= locked.slPrice;
-        if (slHit) {
-          const reachedTp1 = locked.hitTp1;
-          const reachedTp2 = locked.hitTp2;
-          locked.hitSl = true;
-          locked.hitSlAt = nowMs;
-          locked.lifecycleStatus = 'HIT_SL';
-          locked.setup = {
-            ...locked.setup,
-            status: 'INVALID',
-            statusLabel: 'HIT SL 🛑 · Setup selesai',
-            locked: false,
-            lifecycleStatus: 'HIT_SL',
-            hitSl: true,
-          };
-
-          const dedupKey = this.recordEmitted(locked, 'HIT_SL');
+        const tp2Hit = dir === 'SELL' ? lowRef <= locked.tp2Price : highRef >= locked.tp2Price;
+        if (!locked.hitTp2 && tp2Hit) {
+          locked.hitTp2 = true;
+          locked.hitTp2At = nowMs;
+          locked.lifecycleStatus = 'HIT_TP2';
+          changed = true;
+          const synced = this.syncVisualSetup(locked, livePrice);
+          const dedupKey = this.recordEmitted(locked, 'HIT_TP2');
           if (dedupKey) {
             events.push({
-              type: 'HIT_SL',
+              type: 'HIT_TP2',
+              tier,
+              setupKey: locked.setupKey,
+              dedupKey,
+              setup: synced,
+              tracked: { ...locked },
+              triggerPrice: livePrice,
+              at: nowMs,
+              reachedTp1: locked.hitTp1,
+              reachedTp2: true,
+            });
+          }
+        }
+
+        const tp3Hit = dir === 'SELL' ? lowRef <= locked.tp3Price : highRef >= locked.tp3Price;
+        if (!locked.hitTp3 && tp3Hit) {
+          locked.hitTp3 = true;
+          locked.hitTp3At = nowMs;
+          locked.lifecycleStatus = 'HIT_TP3';
+          locked.setup = {
+            ...locked.setup,
+            status: 'TP3',
+            statusLabel: 'HIT TP3 🏆 (+150p) · Setup selesai',
+            locked: false,
+            lifecycleStatus: 'HIT_TP3',
+            hitTp1: locked.hitTp1,
+            hitTp2: locked.hitTp2,
+            hitTp3: true,
+          };
+
+          const dedupKey = this.recordEmitted(locked, 'HIT_TP3');
+          if (dedupKey) {
+            events.push({
+              type: 'HIT_TP3',
               tier,
               setupKey: locked.setupKey,
               dedupKey,
@@ -482,158 +634,64 @@ export class SetupLifecycleManager {
               tracked: { ...locked },
               triggerPrice: livePrice,
               at: nowMs,
-              reachedTp1,
-              reachedTp2,
+              reachedTp1: locked.hitTp1,
+              reachedTp2: locked.hitTp2,
             });
           }
 
-          this.pushResolved(locked, 'HIT_SL', livePrice, nowMs);
+          this.pushResolved(locked, 'HIT_TP3', livePrice, nowMs);
           this.active[tier] = null;
+          resolvedThisTick.add(tier);
           changed = true;
 
           outScan.tiers[tier] = {
             ...outScan.tiers[tier],
             setup: null,
-            stage: 'HIT SL 🛑 · mencari setup baru',
-            reason: 'Setup terdahulu kena SL — menunggu confirmation baru.',
+            stage: 'HIT TP3 🏆 · mencari setup baru',
+            reason: 'Setup terdahulu selesai TP3 (+150 pips) — menunggu confirmation baru.',
           };
           continue;
         }
+      }
 
-        // 3. Missed check: ran straight to TP1 without ever touching entry zone -> unlock cleanly, no false TP win
-        const tp1Hit = dir === 'SELL' ? lowRef <= locked.tp1Price : highRef >= locked.tp1Price;
-        if (!locked.entered && tp1Hit) {
-          locked.lifecycleStatus = 'MISSED';
-          this.pushResolved(locked, 'MISSED', livePrice, nowMs);
-          this.active[tier] = null;
-          changed = true;
+      // Still locked: overlay the frozen tracked setup onto the scan result
+      const visualSetup = this.syncVisualSetup(locked, livePrice);
+      outScan.tiers[tier] = {
+        ...outScan.tiers[tier],
+        setup: visualSetup,
+        stage: locked.hitTp2
+          ? 'LOCKED · HIT TP2 ✓ (tunggu TP3 / SL)'
+          : locked.hitTp1
+            ? 'LOCKED · HIT TP1 ✓ (tunggu TP2/TP3 / SL)'
+            : locked.entered
+              ? 'LOCKED · RUNNING (tunggu TP / SL)'
+              : 'LOCKED · tunggu pullback entry',
+        reason: '',
+      };
+    }
 
-          outScan.tiers[tier] = {
-            ...outScan.tiers[tier],
-            setup: null,
-            stage: 'Setup terlepas · mencari setup baru',
-            reason: 'Harga terus ke TP1 tanpa masuk zon entry — dibuka semula untuk setup baru.',
-          };
-          continue;
-        }
+    // PASS 2: Evaluate unlocked tiers in priority order (low -> medium -> high).
+    // At most ONE tier can be locked globally at any time.
+    for (const tier of TIERS) {
+      if (this.active[tier]) continue;
+      if (resolvedThisTick.has(tier)) continue;
 
-        // 4. TP1 / TP2 / TP3 checks (only once entered)
-        if (locked.entered) {
-          if (!locked.hitTp1 && tp1Hit) {
-            locked.hitTp1 = true;
-            locked.hitTp1At = nowMs;
-            locked.lifecycleStatus = 'HIT_TP1';
-            changed = true;
-            const synced = this.syncVisualSetup(locked, livePrice);
-            const dedupKey = this.recordEmitted(locked, 'HIT_TP1');
-            if (dedupKey) {
-              events.push({
-                type: 'HIT_TP1',
-                tier,
-                setupKey: locked.setupKey,
-                dedupKey,
-                setup: synced,
-                tracked: { ...locked },
-                triggerPrice: livePrice,
-                at: nowMs,
-                reachedTp1: true,
-                reachedTp2: locked.hitTp2,
-              });
-            }
-          }
+      const activeGlobal = this.getAnyActive();
+      const candidate = scan.tiers[tier].setup;
 
-          const tp2Hit = dir === 'SELL' ? lowRef <= locked.tp2Price : highRef >= locked.tp2Price;
-          if (!locked.hitTp2 && tp2Hit) {
-            locked.hitTp2 = true;
-            locked.hitTp2At = nowMs;
-            locked.lifecycleStatus = 'HIT_TP2';
-            changed = true;
-            const synced = this.syncVisualSetup(locked, livePrice);
-            const dedupKey = this.recordEmitted(locked, 'HIT_TP2');
-            if (dedupKey) {
-              events.push({
-                type: 'HIT_TP2',
-                tier,
-                setupKey: locked.setupKey,
-                dedupKey,
-                setup: synced,
-                tracked: { ...locked },
-                triggerPrice: livePrice,
-                at: nowMs,
-                reachedTp1: locked.hitTp1,
-                reachedTp2: true,
-              });
-            }
-          }
-
-          const tp3Hit = dir === 'SELL' ? lowRef <= locked.tp3Price : highRef >= locked.tp3Price;
-          if (!locked.hitTp3 && tp3Hit) {
-            locked.hitTp3 = true;
-            locked.hitTp3At = nowMs;
-            locked.lifecycleStatus = 'HIT_TP3';
-            locked.setup = {
-              ...locked.setup,
-              status: 'TP3',
-              statusLabel: 'HIT TP3 🏆 (+150p) · Setup selesai',
-              locked: false,
-              lifecycleStatus: 'HIT_TP3',
-              hitTp1: locked.hitTp1,
-              hitTp2: locked.hitTp2,
-              hitTp3: true,
-            };
-
-            const dedupKey = this.recordEmitted(locked, 'HIT_TP3');
-            if (dedupKey) {
-              events.push({
-                type: 'HIT_TP3',
-                tier,
-                setupKey: locked.setupKey,
-                dedupKey,
-                setup: { ...locked.setup },
-                tracked: { ...locked },
-                triggerPrice: livePrice,
-                at: nowMs,
-                reachedTp1: locked.hitTp1,
-                reachedTp2: locked.hitTp2,
-              });
-            }
-
-            this.pushResolved(locked, 'HIT_TP3', livePrice, nowMs);
-            this.active[tier] = null;
-            changed = true;
-
-            outScan.tiers[tier] = {
-              ...outScan.tiers[tier],
-              setup: null,
-              stage: 'HIT TP3 🏆 · mencari setup baru',
-              reason: 'Setup terdahulu selesai TP3 (+150 pips) — menunggu confirmation baru.',
-            };
-            continue;
-          }
-        }
-
-        // Still locked: overlay the frozen tracked setup onto the scan result
-        const visualSetup = this.syncVisualSetup(locked, livePrice);
+      if (activeGlobal) {
         outScan.tiers[tier] = {
           ...outScan.tiers[tier],
-          setup: visualSetup,
-          stage: locked.hitTp2
-            ? 'LOCKED · HIT TP2 ✓ (tunggu TP3 / SL)'
-            : locked.hitTp1
-              ? 'LOCKED · HIT TP1 ✓ (tunggu TP2/TP3 / SL)'
-              : locked.entered
-                ? 'LOCKED · RUNNING (tunggu TP / SL)'
-                : 'LOCKED · tunggu pullback entry',
-          reason: '',
+          setup: null,
+          stage: `Ditahan · ${activeGlobal.setup.tierLabel} sedang dikunci`,
+          reason: `Setup ${activeGlobal.setup.tierLabel} (${activeGlobal.direction} ${activeGlobal.zoneBottom.toFixed(2)}–${activeGlobal.zoneTop.toFixed(2)}) sedang aktif — tunggu kena TP3 / SL sebelum setup baru.`,
         };
         continue;
       }
 
-      // Tier is UNLOCKED: check whether the stateless scan found a genuinely new candidate
-      const candidate = scan.tiers[tier].setup;
       if (!candidate) continue;
 
-      const rejectReason = this.checkCandidateRejection(candidate, tier);
+      const rejectReason = this.checkCandidateRejection(candidate, tier, highRef, lowRef);
       if (rejectReason) {
         outScan.tiers[tier] = {
           ...outScan.tiers[tier],
@@ -644,7 +702,7 @@ export class SetupLifecycleManager {
         continue;
       }
 
-      // Lock this new setup
+      // Lock this new setup (globally blocking lower-priority tiers in the rest of this loop)
       const setupKey = makeSetupKey(candidate);
       const fuzzyKey = makeFuzzyKey(tier, candidate.direction, candidate.level.price);
       const alreadyTouched =
@@ -689,8 +747,6 @@ export class SetupLifecycleManager {
       const visualSetup = this.syncVisualSetup(tracked, livePrice);
 
       if (options.seedOnly) {
-        // Seed on first live boot without spamming a stale NEW_SETUP alert,
-        // while still keeping the setup locked for future HIT_TP / HIT_SL alerts.
         this.recordEmitted(tracked, 'NEW_SETUP');
       } else {
         const dedupKey = this.recordEmitted(tracked, 'NEW_SETUP');
@@ -725,7 +781,7 @@ export class SetupLifecycleManager {
     return { scan: outScan, events, changed };
   }
 
-  /** Overlay current locked setups onto an arbitrary scan without mutating state (for read-only endpoints). */
+  /** Overlay current locked setup onto an arbitrary scan without mutating state (for read-only endpoints). */
   overlayScan(scan: ThScanResult, livePrice: number): ThScanResult {
     const outScan: ThScanResult = {
       ...scan,
@@ -735,6 +791,7 @@ export class SetupLifecycleManager {
         high: { ...scan.tiers.high },
       },
     };
+    const activeGlobal = this.getAnyActive();
     for (const tier of TIERS) {
       const locked = this.active[tier];
       if (locked) {
@@ -751,10 +808,17 @@ export class SetupLifecycleManager {
                 : 'LOCKED · tunggu pullback entry',
           reason: '',
         };
+      } else if (activeGlobal) {
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: `Ditahan · ${activeGlobal.setup.tierLabel} sedang dikunci`,
+          reason: `Setup ${activeGlobal.setup.tierLabel} (${activeGlobal.direction} ${activeGlobal.zoneBottom.toFixed(2)}–${activeGlobal.zoneTop.toFixed(2)}) sedang aktif — tunggu kena TP3 / SL sebelum setup baru.`,
+        };
       } else {
         const cand = scan.tiers[tier].setup;
         if (cand) {
-          const reject = this.checkCandidateRejection(cand, tier);
+          const reject = this.checkCandidateRejection(cand, tier, livePrice, livePrice);
           if (reject) {
             outScan.tiers[tier] = {
               ...outScan.tiers[tier],
@@ -771,6 +835,13 @@ export class SetupLifecycleManager {
 
   getActive(tier: RiskTier): TrackedSetup | null {
     return this.active[tier];
+  }
+
+  getAnyActive(): TrackedSetup | null {
+    for (const t of TIERS) {
+      if (this.active[t]) return this.active[t];
+    }
+    return null;
   }
 
   getSnapshot(recentLimit = 10): LifecycleSnapshot {

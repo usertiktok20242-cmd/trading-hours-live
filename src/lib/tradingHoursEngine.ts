@@ -738,7 +738,13 @@ function overlaps(a: ThSetup, b: ThSetup): boolean {
   if (Math.abs(a.level.price - b.level.price) <= OVERLAP_USD) return true;
   // entry zones overlap or are within $3 of each other
   const gap = Math.max(a.zoneBottom, b.zoneBottom) - Math.min(a.zoneTop, b.zoneTop);
-  return gap < OVERLAP_USD;
+  if (gap < OVERLAP_USD) return true;
+  // full SL-TP price envelopes overlap
+  const aLo = Math.min(a.zoneBottom, a.slPrice, a.tp3Price);
+  const aHi = Math.max(a.zoneTop, a.slPrice, a.tp3Price);
+  const bLo = Math.min(b.zoneBottom, b.slPrice, b.tp3Price);
+  const bHi = Math.max(b.zoneTop, b.slPrice, b.tp3Price);
+  return aLo <= bHi && bLo <= aHi;
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -1022,6 +1028,9 @@ function scanTier(
         if (dir === 'SELL' && x.low <= tp1Price) ranAway = true;
         if (dir === 'BUY' && x.high >= tp1Price) ranAway = true;
       }
+      // Also check confirmation candle close & live price so an already-past-TP1 candle is never emitted
+      if (dir === 'SELL' && (price <= tp1Price || c.close <= tp1Price)) ranAway = true;
+      if (dir === 'BUY' && (price >= tp1Price || c.close >= tp1Price)) ranAway = true;
       if (ranAway) {
         lastRejectReason = 'Harga terus bergerak ke TP1 tanpa pullback ke kawasan entry — jangan chase.';
         continue;

@@ -408,7 +408,12 @@ function computeHourlyPath(data, nowMs) {
 function overlaps(a, b) {
   if (Math.abs(a.level.price - b.level.price) <= OVERLAP_USD) return true;
   const gap = Math.max(a.zoneBottom, b.zoneBottom) - Math.min(a.zoneTop, b.zoneTop);
-  return gap < OVERLAP_USD;
+  if (gap < OVERLAP_USD) return true;
+  const aLo = Math.min(a.zoneBottom, a.slPrice, a.tp3Price);
+  const aHi = Math.max(a.zoneTop, a.slPrice, a.tp3Price);
+  const bLo = Math.min(b.zoneBottom, b.slPrice, b.tp3Price);
+  const bHi = Math.max(b.zoneTop, b.slPrice, b.tp3Price);
+  return aLo <= bHi && bLo <= aHi;
 }
 var round2 = (n) => Math.round(n * 100) / 100;
 var pips = (a, b) => Math.round(Math.abs(a - b) / PIP);
@@ -620,6 +625,8 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, trend, h1All, 
         if (dir === "SELL" && x.low <= tp1Price) ranAway = true;
         if (dir === "BUY" && x.high >= tp1Price) ranAway = true;
       }
+      if (dir === "SELL" && (price <= tp1Price || c.close <= tp1Price)) ranAway = true;
+      if (dir === "BUY" && (price >= tp1Price || c.close >= tp1Price)) ranAway = true;
       if (ranAway) {
         lastRejectReason = "Harga terus bergerak ke TP1 tanpa pullback ke kawasan entry \u2014 jangan chase.";
         continue;
@@ -833,13 +840,17 @@ var SetupLifecycleManager = class {
       const parsed = JSON.parse(fs.readFileSync(this.storageFile, "utf8"));
       if (!parsed || typeof parsed !== "object") return;
       if (parsed.active && typeof parsed.active === "object") {
+        let keptOne = false;
         for (const t of TIERS) {
           const item = parsed.active[t];
-          if (item && typeof item === "object" && item.setup && typeof item.setupKey === "string") {
+          if (!keptOne && item && typeof item === "object" && item.setup && typeof item.setupKey === "string") {
             this.active[t] = {
               ...item,
               notifiedEvents: Array.isArray(item.notifiedEvents) ? [...item.notifiedEvents] : []
             };
+            keptOne = true;
+          } else {
+            this.active[t] = null;
           }
         }
       }
@@ -874,6 +885,14 @@ var SetupLifecycleManager = class {
       fs.writeFileSync(this.storageFile, JSON.stringify(payload, null, 2), { mode: 384 });
     } catch {
     }
+  }
+  getGlobalLastResolvedAt() {
+    let maxTs = null;
+    for (const t of TIERS) {
+      const v = this.lastResolvedAt[t];
+      if (v !== null && (maxTs === null || v > maxTs)) maxTs = v;
+    }
+    return maxTs;
   }
   recordEmitted(tracked, type) {
     const dedupKey = `${tracked.setupKey}::${type}`;
@@ -968,36 +987,43 @@ var SetupLifecycleManager = class {
     };
     return { ...tracked.setup };
   }
-  checkCandidateRejection(candidate, tier) {
+  checkCandidateRejection(candidate, tier, highRef, lowRef) {
+    const activeOther = this.getAnyActive();
+    if (activeOther && activeOther.tier !== tier) {
+      return `Ditahan \u2014 setup ${activeOther.setup.tierLabel} (${activeOther.direction} ${activeOther.zoneBottom.toFixed(2)}\u2013${activeOther.zoneTop.toFixed(2)}) sedang dikunci sehingga TP3 / SL.`;
+    }
     if (candidate.status !== "ACTIVE" && candidate.status !== "IN_ZONE") {
       return "Setup sudah berjalan (" + candidate.status + ") \u2014 menunggu confirmation baru.";
     }
+    const dir = candidate.direction;
+    const alreadyPastSl = dir === "SELL" ? highRef >= candidate.slPrice : lowRef <= candidate.slPrice;
+    if (alreadyPastSl) {
+      return "Harga live sudah melepasi SL \u2014 setup diabaikan.";
+    }
+    const alreadyTouched = candidate.inZone || candidate.statusLabel.includes("entry sudah disentuh") || (dir === "SELL" ? highRef >= candidate.zoneBottom : lowRef <= candidate.zoneTop);
+    const alreadyPastTp1 = dir === "SELL" ? lowRef <= candidate.tp1Price || candidate.confirmClose <= candidate.tp1Price : highRef >= candidate.tp1Price || candidate.confirmClose >= candidate.tp1Price;
+    if (!alreadyTouched && alreadyPastTp1) {
+      return "Harga sudah melepasi TP1 tanpa pullback ke zon entry \u2014 setup terlepas (jangan chase).";
+    }
     const setupKey = makeSetupKey(candidate);
-    const lastRes = this.lastResolvedAt[tier];
-    if (lastRes !== null && candidate.confirmCloseTime <= lastRes) {
+    const globalLastRes = this.getGlobalLastResolvedAt();
+    if (globalLastRes !== null && candidate.confirmCloseTime <= globalLastRes) {
       return "Setup terdahulu sudah selesai (TP/SL) \u2014 menunggu candle confirmation baru.";
     }
     for (const r of this.resolvedHistory) {
       if (r.id === candidate.id || r.setupKey === setupKey) {
         return "Setup ini sudah pernah selesai (" + r.outcome + ") \u2014 diabaikan.";
       }
-      if (r.tier === tier && r.direction === candidate.direction && Math.abs(r.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD && (candidate.confirmTime <= r.resolvedAt || Math.abs(candidate.confirmTime - r.confirmTime) <= FUZZY_TIME_WINDOW_MS)) {
+      if (r.direction === candidate.direction && (Math.abs(r.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD || zonesOverlap(r.zoneTop, r.zoneBottom, candidate.zoneTop, candidate.zoneBottom)) && (candidate.confirmTime <= r.resolvedAt || Math.abs(candidate.confirmTime - r.confirmTime) <= FUZZY_TIME_WINDOW_MS)) {
         return "Zon SNR ini sudah selesai (" + r.outcome + ") \u2014 menunggu setup baru.";
-      }
-    }
-    for (const otherTier of TIERS) {
-      if (otherTier === tier) continue;
-      const lockedOther = this.active[otherTier];
-      if (!lockedOther) continue;
-      if (lockedOther.direction === candidate.direction && (Math.abs(lockedOther.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD || zonesOverlap(lockedOther.zoneTop, lockedOther.zoneBottom, candidate.zoneTop, candidate.zoneBottom))) {
-        return `Setup bertindih dengan ${lockedOther.setup.tierLabel} yang sedang dikunci.`;
       }
     }
     return null;
   }
   /**
-   * Reconcile a fresh stateless scan with the stateful per-tier lock.
-   * Returns a scan overlaid with the locked setups plus any deduplicated lifecycle events to notify.
+   * Reconcile a fresh stateless scan with the global single-active-setup lock.
+   * Pass 1: Update/resolve any currently locked setup first.
+   * Pass 2: Only if NO setup is locked across all tiers, lock at most ONE new candidate (low -> medium -> high).
    */
   reconcile(scan, tick, nowMs, options = {}) {
     const events = [];
@@ -1013,38 +1039,142 @@ var SetupLifecycleManager = class {
         high: { ...scan.tiers.high }
       }
     };
+    const resolvedThisTick = /* @__PURE__ */ new Set();
     for (const tier of TIERS) {
       const locked = this.active[tier];
-      if (locked) {
-        const dir = locked.direction;
-        if (!locked.entered) {
-          const touched = dir === "SELL" ? highRef >= locked.zoneBottom : lowRef <= locked.zoneTop;
-          if (touched) {
-            locked.entered = true;
-            locked.filledAt = nowMs;
-            locked.lifecycleStatus = "LOCKED_RUNNING";
-            changed = true;
-          }
+      if (!locked) continue;
+      const dir = locked.direction;
+      if (!locked.entered) {
+        const touched = dir === "SELL" ? highRef >= locked.zoneBottom : lowRef <= locked.zoneTop;
+        if (touched) {
+          locked.entered = true;
+          locked.filledAt = nowMs;
+          locked.lifecycleStatus = "LOCKED_RUNNING";
+          changed = true;
         }
-        const slHit = dir === "SELL" ? highRef >= locked.slPrice : lowRef <= locked.slPrice;
-        if (slHit) {
-          const reachedTp1 = locked.hitTp1;
-          const reachedTp2 = locked.hitTp2;
-          locked.hitSl = true;
-          locked.hitSlAt = nowMs;
-          locked.lifecycleStatus = "HIT_SL";
-          locked.setup = {
-            ...locked.setup,
-            status: "INVALID",
-            statusLabel: "HIT SL \u{1F6D1} \xB7 Setup selesai",
-            locked: false,
-            lifecycleStatus: "HIT_SL",
-            hitSl: true
-          };
-          const dedupKey = this.recordEmitted(locked, "HIT_SL");
+      }
+      const slHit = dir === "SELL" ? highRef >= locked.slPrice : lowRef <= locked.slPrice;
+      if (slHit) {
+        const reachedTp1 = locked.hitTp1;
+        const reachedTp2 = locked.hitTp2;
+        locked.hitSl = true;
+        locked.hitSlAt = nowMs;
+        locked.lifecycleStatus = "HIT_SL";
+        locked.setup = {
+          ...locked.setup,
+          status: "INVALID",
+          statusLabel: "HIT SL \u{1F6D1} \xB7 Setup selesai",
+          locked: false,
+          lifecycleStatus: "HIT_SL",
+          hitSl: true
+        };
+        const dedupKey = this.recordEmitted(locked, "HIT_SL");
+        if (dedupKey) {
+          events.push({
+            type: "HIT_SL",
+            tier,
+            setupKey: locked.setupKey,
+            dedupKey,
+            setup: { ...locked.setup },
+            tracked: { ...locked },
+            triggerPrice: livePrice,
+            at: nowMs,
+            reachedTp1,
+            reachedTp2
+          });
+        }
+        this.pushResolved(locked, "HIT_SL", livePrice, nowMs);
+        this.active[tier] = null;
+        resolvedThisTick.add(tier);
+        changed = true;
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: "HIT SL \u{1F6D1} \xB7 mencari setup baru",
+          reason: "Setup terdahulu kena SL \u2014 menunggu confirmation baru."
+        };
+        continue;
+      }
+      const tp1Hit = dir === "SELL" ? lowRef <= locked.tp1Price : highRef >= locked.tp1Price;
+      if (!locked.entered && tp1Hit) {
+        locked.lifecycleStatus = "MISSED";
+        this.pushResolved(locked, "MISSED", livePrice, nowMs);
+        this.active[tier] = null;
+        resolvedThisTick.add(tier);
+        changed = true;
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: "Setup terlepas \xB7 mencari setup baru",
+          reason: "Harga terus ke TP1 tanpa masuk zon entry \u2014 dibuka semula untuk setup baru."
+        };
+        continue;
+      }
+      if (locked.entered) {
+        if (!locked.hitTp1 && tp1Hit) {
+          locked.hitTp1 = true;
+          locked.hitTp1At = nowMs;
+          locked.lifecycleStatus = "HIT_TP1";
+          changed = true;
+          const synced = this.syncVisualSetup(locked, livePrice);
+          const dedupKey = this.recordEmitted(locked, "HIT_TP1");
           if (dedupKey) {
             events.push({
-              type: "HIT_SL",
+              type: "HIT_TP1",
+              tier,
+              setupKey: locked.setupKey,
+              dedupKey,
+              setup: synced,
+              tracked: { ...locked },
+              triggerPrice: livePrice,
+              at: nowMs,
+              reachedTp1: true,
+              reachedTp2: locked.hitTp2
+            });
+          }
+        }
+        const tp2Hit = dir === "SELL" ? lowRef <= locked.tp2Price : highRef >= locked.tp2Price;
+        if (!locked.hitTp2 && tp2Hit) {
+          locked.hitTp2 = true;
+          locked.hitTp2At = nowMs;
+          locked.lifecycleStatus = "HIT_TP2";
+          changed = true;
+          const synced = this.syncVisualSetup(locked, livePrice);
+          const dedupKey = this.recordEmitted(locked, "HIT_TP2");
+          if (dedupKey) {
+            events.push({
+              type: "HIT_TP2",
+              tier,
+              setupKey: locked.setupKey,
+              dedupKey,
+              setup: synced,
+              tracked: { ...locked },
+              triggerPrice: livePrice,
+              at: nowMs,
+              reachedTp1: locked.hitTp1,
+              reachedTp2: true
+            });
+          }
+        }
+        const tp3Hit = dir === "SELL" ? lowRef <= locked.tp3Price : highRef >= locked.tp3Price;
+        if (!locked.hitTp3 && tp3Hit) {
+          locked.hitTp3 = true;
+          locked.hitTp3At = nowMs;
+          locked.lifecycleStatus = "HIT_TP3";
+          locked.setup = {
+            ...locked.setup,
+            status: "TP3",
+            statusLabel: "HIT TP3 \u{1F3C6} (+150p) \xB7 Setup selesai",
+            locked: false,
+            lifecycleStatus: "HIT_TP3",
+            hitTp1: locked.hitTp1,
+            hitTp2: locked.hitTp2,
+            hitTp3: true
+          };
+          const dedupKey = this.recordEmitted(locked, "HIT_TP3");
+          if (dedupKey) {
+            events.push({
+              type: "HIT_TP3",
               tier,
               setupKey: locked.setupKey,
               dedupKey,
@@ -1052,135 +1182,47 @@ var SetupLifecycleManager = class {
               tracked: { ...locked },
               triggerPrice: livePrice,
               at: nowMs,
-              reachedTp1,
-              reachedTp2
+              reachedTp1: locked.hitTp1,
+              reachedTp2: locked.hitTp2
             });
           }
-          this.pushResolved(locked, "HIT_SL", livePrice, nowMs);
+          this.pushResolved(locked, "HIT_TP3", livePrice, nowMs);
           this.active[tier] = null;
+          resolvedThisTick.add(tier);
           changed = true;
           outScan.tiers[tier] = {
             ...outScan.tiers[tier],
             setup: null,
-            stage: "HIT SL \u{1F6D1} \xB7 mencari setup baru",
-            reason: "Setup terdahulu kena SL \u2014 menunggu confirmation baru."
+            stage: "HIT TP3 \u{1F3C6} \xB7 mencari setup baru",
+            reason: "Setup terdahulu selesai TP3 (+150 pips) \u2014 menunggu confirmation baru."
           };
           continue;
         }
-        const tp1Hit = dir === "SELL" ? lowRef <= locked.tp1Price : highRef >= locked.tp1Price;
-        if (!locked.entered && tp1Hit) {
-          locked.lifecycleStatus = "MISSED";
-          this.pushResolved(locked, "MISSED", livePrice, nowMs);
-          this.active[tier] = null;
-          changed = true;
-          outScan.tiers[tier] = {
-            ...outScan.tiers[tier],
-            setup: null,
-            stage: "Setup terlepas \xB7 mencari setup baru",
-            reason: "Harga terus ke TP1 tanpa masuk zon entry \u2014 dibuka semula untuk setup baru."
-          };
-          continue;
-        }
-        if (locked.entered) {
-          if (!locked.hitTp1 && tp1Hit) {
-            locked.hitTp1 = true;
-            locked.hitTp1At = nowMs;
-            locked.lifecycleStatus = "HIT_TP1";
-            changed = true;
-            const synced = this.syncVisualSetup(locked, livePrice);
-            const dedupKey = this.recordEmitted(locked, "HIT_TP1");
-            if (dedupKey) {
-              events.push({
-                type: "HIT_TP1",
-                tier,
-                setupKey: locked.setupKey,
-                dedupKey,
-                setup: synced,
-                tracked: { ...locked },
-                triggerPrice: livePrice,
-                at: nowMs,
-                reachedTp1: true,
-                reachedTp2: locked.hitTp2
-              });
-            }
-          }
-          const tp2Hit = dir === "SELL" ? lowRef <= locked.tp2Price : highRef >= locked.tp2Price;
-          if (!locked.hitTp2 && tp2Hit) {
-            locked.hitTp2 = true;
-            locked.hitTp2At = nowMs;
-            locked.lifecycleStatus = "HIT_TP2";
-            changed = true;
-            const synced = this.syncVisualSetup(locked, livePrice);
-            const dedupKey = this.recordEmitted(locked, "HIT_TP2");
-            if (dedupKey) {
-              events.push({
-                type: "HIT_TP2",
-                tier,
-                setupKey: locked.setupKey,
-                dedupKey,
-                setup: synced,
-                tracked: { ...locked },
-                triggerPrice: livePrice,
-                at: nowMs,
-                reachedTp1: locked.hitTp1,
-                reachedTp2: true
-              });
-            }
-          }
-          const tp3Hit = dir === "SELL" ? lowRef <= locked.tp3Price : highRef >= locked.tp3Price;
-          if (!locked.hitTp3 && tp3Hit) {
-            locked.hitTp3 = true;
-            locked.hitTp3At = nowMs;
-            locked.lifecycleStatus = "HIT_TP3";
-            locked.setup = {
-              ...locked.setup,
-              status: "TP3",
-              statusLabel: "HIT TP3 \u{1F3C6} (+150p) \xB7 Setup selesai",
-              locked: false,
-              lifecycleStatus: "HIT_TP3",
-              hitTp1: locked.hitTp1,
-              hitTp2: locked.hitTp2,
-              hitTp3: true
-            };
-            const dedupKey = this.recordEmitted(locked, "HIT_TP3");
-            if (dedupKey) {
-              events.push({
-                type: "HIT_TP3",
-                tier,
-                setupKey: locked.setupKey,
-                dedupKey,
-                setup: { ...locked.setup },
-                tracked: { ...locked },
-                triggerPrice: livePrice,
-                at: nowMs,
-                reachedTp1: locked.hitTp1,
-                reachedTp2: locked.hitTp2
-              });
-            }
-            this.pushResolved(locked, "HIT_TP3", livePrice, nowMs);
-            this.active[tier] = null;
-            changed = true;
-            outScan.tiers[tier] = {
-              ...outScan.tiers[tier],
-              setup: null,
-              stage: "HIT TP3 \u{1F3C6} \xB7 mencari setup baru",
-              reason: "Setup terdahulu selesai TP3 (+150 pips) \u2014 menunggu confirmation baru."
-            };
-            continue;
-          }
-        }
-        const visualSetup2 = this.syncVisualSetup(locked, livePrice);
+      }
+      const visualSetup = this.syncVisualSetup(locked, livePrice);
+      outScan.tiers[tier] = {
+        ...outScan.tiers[tier],
+        setup: visualSetup,
+        stage: locked.hitTp2 ? "LOCKED \xB7 HIT TP2 \u2713 (tunggu TP3 / SL)" : locked.hitTp1 ? "LOCKED \xB7 HIT TP1 \u2713 (tunggu TP2/TP3 / SL)" : locked.entered ? "LOCKED \xB7 RUNNING (tunggu TP / SL)" : "LOCKED \xB7 tunggu pullback entry",
+        reason: ""
+      };
+    }
+    for (const tier of TIERS) {
+      if (this.active[tier]) continue;
+      if (resolvedThisTick.has(tier)) continue;
+      const activeGlobal = this.getAnyActive();
+      const candidate = scan.tiers[tier].setup;
+      if (activeGlobal) {
         outScan.tiers[tier] = {
           ...outScan.tiers[tier],
-          setup: visualSetup2,
-          stage: locked.hitTp2 ? "LOCKED \xB7 HIT TP2 \u2713 (tunggu TP3 / SL)" : locked.hitTp1 ? "LOCKED \xB7 HIT TP1 \u2713 (tunggu TP2/TP3 / SL)" : locked.entered ? "LOCKED \xB7 RUNNING (tunggu TP / SL)" : "LOCKED \xB7 tunggu pullback entry",
-          reason: ""
+          setup: null,
+          stage: `Ditahan \xB7 ${activeGlobal.setup.tierLabel} sedang dikunci`,
+          reason: `Setup ${activeGlobal.setup.tierLabel} (${activeGlobal.direction} ${activeGlobal.zoneBottom.toFixed(2)}\u2013${activeGlobal.zoneTop.toFixed(2)}) sedang aktif \u2014 tunggu kena TP3 / SL sebelum setup baru.`
         };
         continue;
       }
-      const candidate = scan.tiers[tier].setup;
       if (!candidate) continue;
-      const rejectReason = this.checkCandidateRejection(candidate, tier);
+      const rejectReason = this.checkCandidateRejection(candidate, tier, highRef, lowRef);
       if (rejectReason) {
         outScan.tiers[tier] = {
           ...outScan.tiers[tier],
@@ -1257,7 +1299,7 @@ var SetupLifecycleManager = class {
     }
     return { scan: outScan, events, changed };
   }
-  /** Overlay current locked setups onto an arbitrary scan without mutating state (for read-only endpoints). */
+  /** Overlay current locked setup onto an arbitrary scan without mutating state (for read-only endpoints). */
   overlayScan(scan, livePrice) {
     const outScan = {
       ...scan,
@@ -1267,6 +1309,7 @@ var SetupLifecycleManager = class {
         high: { ...scan.tiers.high }
       }
     };
+    const activeGlobal = this.getAnyActive();
     for (const tier of TIERS) {
       const locked = this.active[tier];
       if (locked) {
@@ -1277,10 +1320,17 @@ var SetupLifecycleManager = class {
           stage: locked.hitTp2 ? "LOCKED \xB7 HIT TP2 \u2713 (tunggu TP3 / SL)" : locked.hitTp1 ? "LOCKED \xB7 HIT TP1 \u2713 (tunggu TP2/TP3 / SL)" : locked.entered ? "LOCKED \xB7 RUNNING (tunggu TP / SL)" : "LOCKED \xB7 tunggu pullback entry",
           reason: ""
         };
+      } else if (activeGlobal) {
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: `Ditahan \xB7 ${activeGlobal.setup.tierLabel} sedang dikunci`,
+          reason: `Setup ${activeGlobal.setup.tierLabel} (${activeGlobal.direction} ${activeGlobal.zoneBottom.toFixed(2)}\u2013${activeGlobal.zoneTop.toFixed(2)}) sedang aktif \u2014 tunggu kena TP3 / SL sebelum setup baru.`
+        };
       } else {
         const cand = scan.tiers[tier].setup;
         if (cand) {
-          const reject = this.checkCandidateRejection(cand, tier);
+          const reject = this.checkCandidateRejection(cand, tier, livePrice, livePrice);
           if (reject) {
             outScan.tiers[tier] = {
               ...outScan.tiers[tier],
@@ -1296,6 +1346,12 @@ var SetupLifecycleManager = class {
   }
   getActive(tier) {
     return this.active[tier];
+  }
+  getAnyActive() {
+    for (const t of TIERS) {
+      if (this.active[t]) return this.active[t];
+    }
+    return null;
   }
   getSnapshot(recentLimit = 10) {
     const locked = {};
