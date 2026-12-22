@@ -1,0 +1,12 @@
+!.env.example
+*.local
+*.log
+.DS_Store
+.aistudio/
+.data/
+.env*
+.vapid-env.local
+build/
+coverage/
+dist/
+node_modules/
