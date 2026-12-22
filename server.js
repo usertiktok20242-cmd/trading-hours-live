@@ -1,8 +1,8 @@
 // server.ts
 import "dotenv/config";
 import express from "express";
-import fs from "node:fs";
-import path from "node:path";
+import fs2 from "node:fs";
+import path2 from "node:path";
 import { fileURLToPath } from "node:url";
 import * as webpush from "web-push";
 
@@ -388,13 +388,13 @@ function computeHourlyPath(data, nowMs) {
     const lb = bars.find((b) => b.low <= low + 1e-9);
     lowTime = lb ? lb.time : null;
   }
-  let path2 = "UNDETERMINED";
-  if (highTime !== null && lowTime !== null && highTime !== lowTime) path2 = highTime < lowTime ? "OHLC" : "OLHC";
+  let path3 = "UNDETERMINED";
+  if (highTime !== null && lowTime !== null && highTime !== lowTime) path3 = highTime < lowTime ? "OHLC" : "OLHC";
   const close = cur ? cur.close : bars.length ? bars[bars.length - 1].close : null;
   return {
     hourLabel: formatMyt(hourStart),
-    path: path2,
-    pathLabel: path2 === "OHLC" ? "OHLC \xB7 Open \u2192 High \u2192 Low \u2192 Close (high dahulu)" : path2 === "OLHC" ? "OLHC \xB7 Open \u2192 Low \u2192 High \u2192 Close (low dahulu)" : "Belum jelas (high & low dalam candle sama)",
+    path: path3,
+    pathLabel: path3 === "OHLC" ? "OHLC \xB7 Open \u2192 High \u2192 Low \u2192 Close (high dahulu)" : path3 === "OLHC" ? "OLHC \xB7 Open \u2192 Low \u2192 High \u2192 Close (low dahulu)" : "Belum jelas (high & low dalam candle sama)",
     open,
     high,
     low,
@@ -786,9 +786,557 @@ function classifyCscSetup(dir, level, c, closeTime, index, closed, candidates, h
   return { kind: "REJECTION_SNR", label: "Rejection " + (dir === "SELL" ? "Resistance" : "Support") + " \xB7 " + level.origin };
 }
 
+// src/lib/setupLifecycle.ts
+import fs from "node:fs";
+import path from "node:path";
+var TIERS = ["low", "medium", "high"];
+var FUZZY_LEVEL_USD = 3;
+var FUZZY_TIME_WINDOW_MS = 5 * 6e4;
+function levelBucket(price) {
+  return Math.round(price / FUZZY_LEVEL_USD) * FUZZY_LEVEL_USD;
+}
+function makeSetupKey(setup) {
+  return `${setup.tier}|${setup.direction}|${setup.confirmTime}|${levelBucket(setup.level.price)}`;
+}
+function makeFuzzyKey(tier, direction, levelPrice) {
+  return `${tier}|${direction}|${levelBucket(levelPrice)}`;
+}
+function pipsBetween(a, b) {
+  return Math.round(Math.abs(a - b) / PIP * 10) / 10;
+}
+function zonesOverlap(aTop, aBottom, bTop, bBottom, pad2 = 1.5) {
+  return aBottom <= bTop + pad2 && bBottom <= aTop + pad2;
+}
+var SetupLifecycleManager = class {
+  constructor(options = {}) {
+    this.active = {
+      low: null,
+      medium: null,
+      high: null
+    };
+    this.resolvedHistory = [];
+    this.lastResolvedAt = {
+      low: null,
+      medium: null,
+      high: null
+    };
+    this.emittedEventKeys = /* @__PURE__ */ new Set();
+    this.storageFile = options.storageFile;
+    this.maxHistory = options.maxHistory ?? 120;
+    this.maxEmittedKeys = options.maxEmittedKeys ?? 1e3;
+    this.load();
+  }
+  load() {
+    if (!this.storageFile) return;
+    try {
+      if (!fs.existsSync(this.storageFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.storageFile, "utf8"));
+      if (!parsed || typeof parsed !== "object") return;
+      if (parsed.active && typeof parsed.active === "object") {
+        for (const t of TIERS) {
+          const item = parsed.active[t];
+          if (item && typeof item === "object" && item.setup && typeof item.setupKey === "string") {
+            this.active[t] = {
+              ...item,
+              notifiedEvents: Array.isArray(item.notifiedEvents) ? [...item.notifiedEvents] : []
+            };
+          }
+        }
+      }
+      if (Array.isArray(parsed.resolvedHistory)) {
+        this.resolvedHistory = parsed.resolvedHistory.slice(-this.maxHistory);
+      }
+      if (parsed.lastResolvedAt && typeof parsed.lastResolvedAt === "object") {
+        for (const t of TIERS) {
+          const v = parsed.lastResolvedAt[t];
+          this.lastResolvedAt[t] = typeof v === "number" && Number.isFinite(v) ? v : null;
+        }
+      }
+      if (Array.isArray(parsed.emittedEventKeys)) {
+        for (const k of parsed.emittedEventKeys) {
+          if (typeof k === "string") this.emittedEventKeys.add(k);
+        }
+      }
+    } catch {
+    }
+  }
+  save() {
+    if (!this.storageFile) return;
+    try {
+      fs.mkdirSync(path.dirname(this.storageFile), { recursive: true, mode: 448 });
+      const payload = {
+        version: 1,
+        active: this.active,
+        resolvedHistory: this.resolvedHistory.slice(-this.maxHistory),
+        lastResolvedAt: this.lastResolvedAt,
+        emittedEventKeys: Array.from(this.emittedEventKeys).slice(-this.maxEmittedKeys)
+      };
+      fs.writeFileSync(this.storageFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    } catch {
+    }
+  }
+  recordEmitted(tracked, type) {
+    const dedupKey = `${tracked.setupKey}::${type}`;
+    if (this.emittedEventKeys.has(dedupKey) || tracked.notifiedEvents.includes(type)) {
+      return null;
+    }
+    this.emittedEventKeys.add(dedupKey);
+    while (this.emittedEventKeys.size > this.maxEmittedKeys) {
+      const first = this.emittedEventKeys.values().next().value;
+      if (!first) break;
+      this.emittedEventKeys.delete(first);
+    }
+    tracked.notifiedEvents.push(type);
+    return dedupKey;
+  }
+  pushResolved(tracked, outcome, triggerPrice, nowMs) {
+    const rec = {
+      id: tracked.setup.id,
+      setupKey: tracked.setupKey,
+      fuzzyKey: tracked.fuzzyKey,
+      tier: tracked.tier,
+      direction: tracked.direction,
+      setupType: tracked.setup.setupType,
+      levelPrice: tracked.levelPrice,
+      zoneBottom: tracked.zoneBottom,
+      zoneTop: tracked.zoneTop,
+      entryPrice: tracked.entryPrice,
+      slPrice: tracked.slPrice,
+      tp1Price: tracked.tp1Price,
+      tp2Price: tracked.tp2Price,
+      tp3Price: tracked.tp3Price,
+      confirmTime: tracked.confirmTime,
+      confirmCloseTime: tracked.confirmCloseTime,
+      confirmLabel: tracked.setup.confirmLabel,
+      lockedAt: tracked.lockedAt,
+      resolvedAt: nowMs,
+      outcome,
+      triggerPrice,
+      entered: tracked.entered,
+      hitTp1: tracked.hitTp1,
+      hitTp2: tracked.hitTp2,
+      hitTp3: tracked.hitTp3,
+      hitSl: tracked.hitSl
+    };
+    this.resolvedHistory.push(rec);
+    if (this.resolvedHistory.length > this.maxHistory) {
+      this.resolvedHistory = this.resolvedHistory.slice(-this.maxHistory);
+    }
+    this.lastResolvedAt[tracked.tier] = nowMs;
+  }
+  syncVisualSetup(tracked, livePrice) {
+    const inZone = livePrice >= tracked.zoneBottom && livePrice <= tracked.zoneTop;
+    const distancePips = inZone ? 0 : tracked.direction === "SELL" ? pipsBetween(livePrice, tracked.zoneBottom) : pipsBetween(livePrice, tracked.zoneTop);
+    let status = "ACTIVE";
+    let statusLabel = "LOCKED \xB7 tunggu pullback ke kawasan entry";
+    if (tracked.hitTp2) {
+      status = "TP2";
+      statusLabel = "LOCKED \xB7 HIT TP2 \u2713 (+100p) \xB7 tunggu TP3 / SL";
+      tracked.lifecycleStatus = "HIT_TP2";
+    } else if (tracked.hitTp1) {
+      status = "TP1";
+      statusLabel = "LOCKED \xB7 HIT TP1 \u2713 (+50p) \xB7 tunggu TP2/TP3 / SL";
+      tracked.lifecycleStatus = "HIT_TP1";
+    } else if (inZone) {
+      status = "IN_ZONE";
+      statusLabel = "LOCKED \xB7 HARGA DALAM KAWASAN ENTRY";
+      tracked.lifecycleStatus = "LOCKED_RUNNING";
+    } else if (tracked.entered) {
+      status = "ACTIVE";
+      statusLabel = "LOCKED \xB7 RUNNING (entry disentuh \xB7 tunggu TP/SL)";
+      tracked.lifecycleStatus = "LOCKED_RUNNING";
+    } else {
+      status = "ACTIVE";
+      statusLabel = "LOCKED \xB7 tunggu pullback ke kawasan entry";
+      tracked.lifecycleStatus = "LOCKED_WAITING_ENTRY";
+    }
+    tracked.setup = {
+      ...tracked.setup,
+      status,
+      statusLabel,
+      inZone,
+      distancePips,
+      locked: true,
+      lifecycleStatus: tracked.lifecycleStatus,
+      entered: tracked.entered,
+      filledAt: tracked.filledAt,
+      hitTp1: tracked.hitTp1,
+      hitTp2: tracked.hitTp2,
+      hitTp3: tracked.hitTp3,
+      hitSl: tracked.hitSl,
+      lockedAt: tracked.lockedAt
+    };
+    return { ...tracked.setup };
+  }
+  checkCandidateRejection(candidate, tier) {
+    if (candidate.status !== "ACTIVE" && candidate.status !== "IN_ZONE") {
+      return "Setup sudah berjalan (" + candidate.status + ") \u2014 menunggu confirmation baru.";
+    }
+    const setupKey = makeSetupKey(candidate);
+    const lastRes = this.lastResolvedAt[tier];
+    if (lastRes !== null && candidate.confirmCloseTime <= lastRes) {
+      return "Setup terdahulu sudah selesai (TP/SL) \u2014 menunggu candle confirmation baru.";
+    }
+    for (const r of this.resolvedHistory) {
+      if (r.id === candidate.id || r.setupKey === setupKey) {
+        return "Setup ini sudah pernah selesai (" + r.outcome + ") \u2014 diabaikan.";
+      }
+      if (r.tier === tier && r.direction === candidate.direction && Math.abs(r.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD && (candidate.confirmTime <= r.resolvedAt || Math.abs(candidate.confirmTime - r.confirmTime) <= FUZZY_TIME_WINDOW_MS)) {
+        return "Zon SNR ini sudah selesai (" + r.outcome + ") \u2014 menunggu setup baru.";
+      }
+    }
+    for (const otherTier of TIERS) {
+      if (otherTier === tier) continue;
+      const lockedOther = this.active[otherTier];
+      if (!lockedOther) continue;
+      if (lockedOther.direction === candidate.direction && (Math.abs(lockedOther.levelPrice - candidate.level.price) <= FUZZY_LEVEL_USD || zonesOverlap(lockedOther.zoneTop, lockedOther.zoneBottom, candidate.zoneTop, candidate.zoneBottom))) {
+        return `Setup bertindih dengan ${lockedOther.setup.tierLabel} yang sedang dikunci.`;
+      }
+    }
+    return null;
+  }
+  /**
+   * Reconcile a fresh stateless scan with the stateful per-tier lock.
+   * Returns a scan overlaid with the locked setups plus any deduplicated lifecycle events to notify.
+   */
+  reconcile(scan, tick, nowMs, options = {}) {
+    const events = [];
+    let changed = false;
+    const livePrice = tick.price;
+    const highRef = Math.max(livePrice, tick.ask ?? livePrice, tick.high ?? livePrice);
+    const lowRef = Math.min(livePrice, tick.bid ?? livePrice, tick.low ?? livePrice);
+    const outScan = {
+      ...scan,
+      tiers: {
+        low: { ...scan.tiers.low },
+        medium: { ...scan.tiers.medium },
+        high: { ...scan.tiers.high }
+      }
+    };
+    for (const tier of TIERS) {
+      const locked = this.active[tier];
+      if (locked) {
+        const dir = locked.direction;
+        if (!locked.entered) {
+          const touched = dir === "SELL" ? highRef >= locked.zoneBottom : lowRef <= locked.zoneTop;
+          if (touched) {
+            locked.entered = true;
+            locked.filledAt = nowMs;
+            locked.lifecycleStatus = "LOCKED_RUNNING";
+            changed = true;
+          }
+        }
+        const slHit = dir === "SELL" ? highRef >= locked.slPrice : lowRef <= locked.slPrice;
+        if (slHit) {
+          const reachedTp1 = locked.hitTp1;
+          const reachedTp2 = locked.hitTp2;
+          locked.hitSl = true;
+          locked.hitSlAt = nowMs;
+          locked.lifecycleStatus = "HIT_SL";
+          locked.setup = {
+            ...locked.setup,
+            status: "INVALID",
+            statusLabel: "HIT SL \u{1F6D1} \xB7 Setup selesai",
+            locked: false,
+            lifecycleStatus: "HIT_SL",
+            hitSl: true
+          };
+          const dedupKey = this.recordEmitted(locked, "HIT_SL");
+          if (dedupKey) {
+            events.push({
+              type: "HIT_SL",
+              tier,
+              setupKey: locked.setupKey,
+              dedupKey,
+              setup: { ...locked.setup },
+              tracked: { ...locked },
+              triggerPrice: livePrice,
+              at: nowMs,
+              reachedTp1,
+              reachedTp2
+            });
+          }
+          this.pushResolved(locked, "HIT_SL", livePrice, nowMs);
+          this.active[tier] = null;
+          changed = true;
+          outScan.tiers[tier] = {
+            ...outScan.tiers[tier],
+            setup: null,
+            stage: "HIT SL \u{1F6D1} \xB7 mencari setup baru",
+            reason: "Setup terdahulu kena SL \u2014 menunggu confirmation baru."
+          };
+          continue;
+        }
+        const tp1Hit = dir === "SELL" ? lowRef <= locked.tp1Price : highRef >= locked.tp1Price;
+        if (!locked.entered && tp1Hit) {
+          locked.lifecycleStatus = "MISSED";
+          this.pushResolved(locked, "MISSED", livePrice, nowMs);
+          this.active[tier] = null;
+          changed = true;
+          outScan.tiers[tier] = {
+            ...outScan.tiers[tier],
+            setup: null,
+            stage: "Setup terlepas \xB7 mencari setup baru",
+            reason: "Harga terus ke TP1 tanpa masuk zon entry \u2014 dibuka semula untuk setup baru."
+          };
+          continue;
+        }
+        if (locked.entered) {
+          if (!locked.hitTp1 && tp1Hit) {
+            locked.hitTp1 = true;
+            locked.hitTp1At = nowMs;
+            locked.lifecycleStatus = "HIT_TP1";
+            changed = true;
+            const synced = this.syncVisualSetup(locked, livePrice);
+            const dedupKey = this.recordEmitted(locked, "HIT_TP1");
+            if (dedupKey) {
+              events.push({
+                type: "HIT_TP1",
+                tier,
+                setupKey: locked.setupKey,
+                dedupKey,
+                setup: synced,
+                tracked: { ...locked },
+                triggerPrice: livePrice,
+                at: nowMs,
+                reachedTp1: true,
+                reachedTp2: locked.hitTp2
+              });
+            }
+          }
+          const tp2Hit = dir === "SELL" ? lowRef <= locked.tp2Price : highRef >= locked.tp2Price;
+          if (!locked.hitTp2 && tp2Hit) {
+            locked.hitTp2 = true;
+            locked.hitTp2At = nowMs;
+            locked.lifecycleStatus = "HIT_TP2";
+            changed = true;
+            const synced = this.syncVisualSetup(locked, livePrice);
+            const dedupKey = this.recordEmitted(locked, "HIT_TP2");
+            if (dedupKey) {
+              events.push({
+                type: "HIT_TP2",
+                tier,
+                setupKey: locked.setupKey,
+                dedupKey,
+                setup: synced,
+                tracked: { ...locked },
+                triggerPrice: livePrice,
+                at: nowMs,
+                reachedTp1: locked.hitTp1,
+                reachedTp2: true
+              });
+            }
+          }
+          const tp3Hit = dir === "SELL" ? lowRef <= locked.tp3Price : highRef >= locked.tp3Price;
+          if (!locked.hitTp3 && tp3Hit) {
+            locked.hitTp3 = true;
+            locked.hitTp3At = nowMs;
+            locked.lifecycleStatus = "HIT_TP3";
+            locked.setup = {
+              ...locked.setup,
+              status: "TP3",
+              statusLabel: "HIT TP3 \u{1F3C6} (+150p) \xB7 Setup selesai",
+              locked: false,
+              lifecycleStatus: "HIT_TP3",
+              hitTp1: locked.hitTp1,
+              hitTp2: locked.hitTp2,
+              hitTp3: true
+            };
+            const dedupKey = this.recordEmitted(locked, "HIT_TP3");
+            if (dedupKey) {
+              events.push({
+                type: "HIT_TP3",
+                tier,
+                setupKey: locked.setupKey,
+                dedupKey,
+                setup: { ...locked.setup },
+                tracked: { ...locked },
+                triggerPrice: livePrice,
+                at: nowMs,
+                reachedTp1: locked.hitTp1,
+                reachedTp2: locked.hitTp2
+              });
+            }
+            this.pushResolved(locked, "HIT_TP3", livePrice, nowMs);
+            this.active[tier] = null;
+            changed = true;
+            outScan.tiers[tier] = {
+              ...outScan.tiers[tier],
+              setup: null,
+              stage: "HIT TP3 \u{1F3C6} \xB7 mencari setup baru",
+              reason: "Setup terdahulu selesai TP3 (+150 pips) \u2014 menunggu confirmation baru."
+            };
+            continue;
+          }
+        }
+        const visualSetup2 = this.syncVisualSetup(locked, livePrice);
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: visualSetup2,
+          stage: locked.hitTp2 ? "LOCKED \xB7 HIT TP2 \u2713 (tunggu TP3 / SL)" : locked.hitTp1 ? "LOCKED \xB7 HIT TP1 \u2713 (tunggu TP2/TP3 / SL)" : locked.entered ? "LOCKED \xB7 RUNNING (tunggu TP / SL)" : "LOCKED \xB7 tunggu pullback entry",
+          reason: ""
+        };
+        continue;
+      }
+      const candidate = scan.tiers[tier].setup;
+      if (!candidate) continue;
+      const rejectReason = this.checkCandidateRejection(candidate, tier);
+      if (rejectReason) {
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: null,
+          stage: "Menunggu confirmation baru",
+          reason: rejectReason
+        };
+        continue;
+      }
+      const setupKey = makeSetupKey(candidate);
+      const fuzzyKey = makeFuzzyKey(tier, candidate.direction, candidate.level.price);
+      const alreadyTouched = candidate.inZone || candidate.statusLabel.includes("entry sudah disentuh") || (candidate.direction === "SELL" ? highRef >= candidate.zoneBottom : lowRef <= candidate.zoneTop);
+      const tracked = {
+        setup: { ...candidate },
+        setupKey,
+        fuzzyKey,
+        tier,
+        direction: candidate.direction,
+        levelPrice: candidate.level.price,
+        zoneTop: candidate.zoneTop,
+        zoneBottom: candidate.zoneBottom,
+        entryPrice: candidate.entryPrice,
+        slPrice: candidate.slPrice,
+        tp1Price: candidate.tp1Price,
+        tp2Price: candidate.tp2Price,
+        tp3Price: candidate.tp3Price,
+        confirmTime: candidate.confirmTime,
+        confirmCloseTime: candidate.confirmCloseTime,
+        lockedAt: nowMs,
+        entered: alreadyTouched,
+        filledAt: alreadyTouched ? nowMs : null,
+        hitTp1: false,
+        hitTp1At: null,
+        hitTp2: false,
+        hitTp2At: null,
+        hitTp3: false,
+        hitTp3At: null,
+        hitSl: false,
+        hitSlAt: null,
+        lifecycleStatus: alreadyTouched ? "LOCKED_RUNNING" : "LOCKED_WAITING_ENTRY",
+        notifiedEvents: []
+      };
+      this.active[tier] = tracked;
+      changed = true;
+      const visualSetup = this.syncVisualSetup(tracked, livePrice);
+      if (options.seedOnly) {
+        this.recordEmitted(tracked, "NEW_SETUP");
+      } else {
+        const dedupKey = this.recordEmitted(tracked, "NEW_SETUP");
+        if (dedupKey) {
+          events.push({
+            type: "NEW_SETUP",
+            tier,
+            setupKey: tracked.setupKey,
+            dedupKey,
+            setup: visualSetup,
+            tracked: { ...tracked },
+            triggerPrice: livePrice,
+            at: nowMs,
+            reachedTp1: false,
+            reachedTp2: false
+          });
+        }
+      }
+      outScan.tiers[tier] = {
+        ...outScan.tiers[tier],
+        setup: visualSetup,
+        stage: tracked.entered ? "LOCKED \xB7 RUNNING (tunggu TP / SL)" : "LOCKED \xB7 tunggu pullback entry",
+        reason: ""
+      };
+    }
+    if (changed) {
+      this.save();
+    }
+    return { scan: outScan, events, changed };
+  }
+  /** Overlay current locked setups onto an arbitrary scan without mutating state (for read-only endpoints). */
+  overlayScan(scan, livePrice) {
+    const outScan = {
+      ...scan,
+      tiers: {
+        low: { ...scan.tiers.low },
+        medium: { ...scan.tiers.medium },
+        high: { ...scan.tiers.high }
+      }
+    };
+    for (const tier of TIERS) {
+      const locked = this.active[tier];
+      if (locked) {
+        const visualSetup = this.syncVisualSetup(locked, livePrice);
+        outScan.tiers[tier] = {
+          ...outScan.tiers[tier],
+          setup: visualSetup,
+          stage: locked.hitTp2 ? "LOCKED \xB7 HIT TP2 \u2713 (tunggu TP3 / SL)" : locked.hitTp1 ? "LOCKED \xB7 HIT TP1 \u2713 (tunggu TP2/TP3 / SL)" : locked.entered ? "LOCKED \xB7 RUNNING (tunggu TP / SL)" : "LOCKED \xB7 tunggu pullback entry",
+          reason: ""
+        };
+      } else {
+        const cand = scan.tiers[tier].setup;
+        if (cand) {
+          const reject = this.checkCandidateRejection(cand, tier);
+          if (reject) {
+            outScan.tiers[tier] = {
+              ...outScan.tiers[tier],
+              setup: null,
+              stage: "Menunggu confirmation baru",
+              reason: reject
+            };
+          }
+        }
+      }
+    }
+    return outScan;
+  }
+  getActive(tier) {
+    return this.active[tier];
+  }
+  getSnapshot(recentLimit = 10) {
+    const locked = {};
+    for (const t of TIERS) {
+      const item = this.active[t];
+      locked[t] = item ? {
+        locked: true,
+        setupKey: item.setupKey,
+        id: item.setup.id,
+        direction: item.direction,
+        setupType: item.setup.setupType,
+        lifecycleStatus: item.lifecycleStatus,
+        entered: item.entered,
+        filledAt: item.filledAt,
+        hitTp1: item.hitTp1,
+        hitTp2: item.hitTp2,
+        hitTp3: item.hitTp3,
+        hitSl: item.hitSl,
+        zoneBottom: item.zoneBottom,
+        zoneTop: item.zoneTop,
+        entryPrice: item.entryPrice,
+        slPrice: item.slPrice,
+        tp1Price: item.tp1Price,
+        tp2Price: item.tp2Price,
+        tp3Price: item.tp3Price,
+        confirmTime: item.confirmTime,
+        confirmLabel: item.setup.confirmLabel,
+        lockedAt: item.lockedAt
+      } : null;
+    }
+    return {
+      locked,
+      recentResolved: this.resolvedHistory.slice(-recentLimit).reverse(),
+      lastResolvedAt: { ...this.lastResolvedAt }
+    };
+  }
+};
+
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path.dirname(__filename);
+var __dirname = path2.dirname(__filename);
 var ALLOWED_INSTRUMENTS = /* @__PURE__ */ new Set(["XAU_USD", "WTICO_USD"]);
 var ALLOWED_TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"];
 var TF_TO_MS = {
@@ -1255,15 +1803,15 @@ function parseTimeframe(raw) {
   const upper = raw.toUpperCase();
   return ALLOWED_TIMEFRAMES.includes(upper) ? upper : null;
 }
-var DATA_DIR = path.resolve(__dirname, ".data");
-var VAPID_FILE = path.resolve(DATA_DIR, "vapid-keys.json");
-var SUBS_FILE = path.resolve(DATA_DIR, "push-subscriptions.json");
+var DATA_DIR = path2.resolve(__dirname, ".data");
+var VAPID_FILE = path2.resolve(DATA_DIR, "vapid-keys.json");
+var SUBS_FILE = path2.resolve(DATA_DIR, "push-subscriptions.json");
 var MAX_SUBSCRIPTIONS = 250;
 var SENT_IDS_MAX = 500;
 function ensureDataDir() {
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs2.existsSync(DATA_DIR)) {
+      fs2.mkdirSync(DATA_DIR, { recursive: true });
     }
   } catch {
   }
@@ -1276,8 +1824,8 @@ function loadOrCreateVapidKeys() {
     return { publicKey: envPublic, privateKey: envPrivate, subject };
   }
   try {
-    if (fs.existsSync(VAPID_FILE)) {
-      const saved = JSON.parse(fs.readFileSync(VAPID_FILE, "utf8"));
+    if (fs2.existsSync(VAPID_FILE)) {
+      const saved = JSON.parse(fs2.readFileSync(VAPID_FILE, "utf8"));
       if (saved.publicKey && saved.privateKey) {
         return { publicKey: saved.publicKey, privateKey: saved.privateKey, subject };
       }
@@ -1287,7 +1835,7 @@ function loadOrCreateVapidKeys() {
   const generated = webpush.generateVAPIDKeys();
   try {
     ensureDataDir();
-    fs.writeFileSync(
+    fs2.writeFileSync(
       VAPID_FILE,
       JSON.stringify({ publicKey: generated.publicKey, privateKey: generated.privateKey }, null, 2),
       { mode: 384 }
@@ -1301,8 +1849,8 @@ webpush.setVapidDetails(vapidConfig.subject, vapidConfig.publicKey, vapidConfig.
 function loadSubscriptions() {
   const map = /* @__PURE__ */ new Map();
   try {
-    if (!fs.existsSync(SUBS_FILE)) return map;
-    const raw = JSON.parse(fs.readFileSync(SUBS_FILE, "utf8"));
+    if (!fs2.existsSync(SUBS_FILE)) return map;
+    const raw = JSON.parse(fs2.readFileSync(SUBS_FILE, "utf8"));
     if (Array.isArray(raw)) {
       for (const item of raw) {
         if (isValidStoredSubscription(item)) {
@@ -1317,7 +1865,7 @@ function loadSubscriptions() {
 function saveSubscriptions() {
   try {
     ensureDataDir();
-    fs.writeFileSync(
+    fs2.writeFileSync(
       SUBS_FILE,
       JSON.stringify(Array.from(pushSubscriptions.values()), null, 2),
       { mode: 384 }
@@ -1421,8 +1969,8 @@ async function broadcastWebPush(payload, options) {
 var TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
 var TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID ?? "").trim();
 var TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
-var TELEGRAM_PREFS_FILE = path.resolve(DATA_DIR, "telegram-preferences.json");
-var TELEGRAM_SENT_FILE = path.resolve(DATA_DIR, "telegram-sent-ids.json");
+var TELEGRAM_PREFS_FILE = path2.resolve(DATA_DIR, "telegram-preferences.json");
+var TELEGRAM_SENT_FILE = path2.resolve(DATA_DIR, "telegram-sent-ids.json");
 var TELEGRAM_SENT_IDS_MAX = 500;
 var TELEGRAM_TEST_TEXT = "\u23F0 TRADING HOURS LIVE \xB7 \u2705 Ujian notifikasi Telegram berjaya! Pelayan mengimbas setup CSC Trading Hours XAUUSD setiap saat.";
 function parseTelegramTiersEnv() {
@@ -1436,8 +1984,8 @@ function parseTelegramTiersEnv() {
 function loadTelegramTiers() {
   const defaults = parseTelegramTiersEnv();
   try {
-    if (fs.existsSync(TELEGRAM_PREFS_FILE)) {
-      const saved = JSON.parse(fs.readFileSync(TELEGRAM_PREFS_FILE, "utf8"));
+    if (fs2.existsSync(TELEGRAM_PREFS_FILE)) {
+      const saved = JSON.parse(fs2.readFileSync(TELEGRAM_PREFS_FILE, "utf8"));
       return {
         low: typeof saved.low === "boolean" ? saved.low : defaults.low,
         medium: typeof saved.medium === "boolean" ? saved.medium : defaults.medium,
@@ -1452,14 +2000,14 @@ var telegramTiers = loadTelegramTiers();
 function saveTelegramTiers() {
   try {
     ensureDataDir();
-    fs.writeFileSync(TELEGRAM_PREFS_FILE, JSON.stringify(telegramTiers, null, 2), { mode: 384 });
+    fs2.writeFileSync(TELEGRAM_PREFS_FILE, JSON.stringify(telegramTiers, null, 2), { mode: 384 });
   } catch {
   }
 }
 var telegramSentIds = /* @__PURE__ */ new Set();
 try {
-  if (fs.existsSync(TELEGRAM_SENT_FILE)) {
-    const saved = JSON.parse(fs.readFileSync(TELEGRAM_SENT_FILE, "utf8"));
+  if (fs2.existsSync(TELEGRAM_SENT_FILE)) {
+    const saved = JSON.parse(fs2.readFileSync(TELEGRAM_SENT_FILE, "utf8"));
     if (Array.isArray(saved)) {
       for (const id of saved) if (typeof id === "string") telegramSentIds.add(id);
     }
@@ -1475,7 +2023,7 @@ function rememberTelegramSentId(id) {
   }
   try {
     ensureDataDir();
-    fs.writeFileSync(TELEGRAM_SENT_FILE, JSON.stringify(Array.from(telegramSentIds)), { mode: 384 });
+    fs2.writeFileSync(TELEGRAM_SENT_FILE, JSON.stringify(Array.from(telegramSentIds)), { mode: 384 });
   } catch {
   }
 }
@@ -1513,34 +2061,144 @@ async function sendTelegramMessage(text) {
     return { ok: false, message: "Ralat rangkaian semasa menghubungi Telegram." };
   }
 }
-function buildTelegramSetupMessage(setup) {
+var TRACKED_SETUPS_FILE = path2.resolve(DATA_DIR, "tracked-setups.json");
+var lifecycleManager = new SetupLifecycleManager({ storageFile: TRACKED_SETUPS_FILE });
+function buildTelegramLifecycleMessage(event) {
+  const { setup, type, triggerPrice, at, reachedTp1, reachedTp2 } = event;
   const dirEmoji = setup.direction === "BUY" ? "\u{1F7E2}" : "\u{1F534}";
   const e = escapeTelegramHtml;
   const f = (n) => n.toFixed(2);
+  const mytTime = formatMyt(at, true) + " MYT";
+  if (type === "NEW_SETUP") {
+    return [
+      `\u23F0 <b>TRADING HOURS LIVE \xB7 Setup TH Baru (LOCKED)</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD`,
+      `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)}`,
+      `<b>Tahap Risiko:</b> ${e(setup.tierLabel)}`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Level SNR:</b> ${e(setup.level.origin)} ${f(setup.level.price)}`,
+      `<b>Confirmation:</b> ${e(setup.confirmLabel)} MYT`,
+      `<b>Timing:</b> ${e(setup.thWindowLabel)}`,
+      `<b>Status:</b> ${e(setup.statusLabel)}`,
+      ``,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} \u2013 ${f(setup.zoneTop)}`,
+      `<b>SL:</b> ${f(setup.slPrice)} (${setup.slPips} pip \xB7 wick + 20p)`,
+      `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) \xB7 <b>TP2:</b> ${f(setup.tp2Price)} (+100p) \xB7 <b>TP3:</b> ${f(setup.tp3Price)} (+150p)`,
+      `<b>Risiko:</b> ${setup.riskUscPer001.toFixed(2)} USC @ 0.01 lot`,
+      `<i>Setup dikunci sehingga kena TP3 atau SL sebelum setup baru dikeluarkan.</i>`
+    ].join("\n");
+  }
+  if (type === "HIT_TP1") {
+    return [
+      `\u{1F3AF} <b>TRADING HOURS LIVE \xB7 HIT TP1 (+50 pips)</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD \xB7 ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} \u2013 ${f(setup.zoneTop)}`,
+      `<b>TP1 Dicapai:</b> ${f(setup.tp1Price)} (Harga live: ${f(triggerPrice)})`,
+      `<b>Baki Sasaran:</b> TP2 ${f(setup.tp2Price)} (+100p) \xB7 TP3 ${f(setup.tp3Price)} (+150p) \xB7 SL ${f(setup.slPrice)}`,
+      `<b>Masa:</b> ${mytTime}`,
+      `<i>Setup kekal dikunci untuk TP2/TP3 atau SL.</i>`
+    ].join("\n");
+  }
+  if (type === "HIT_TP2") {
+    return [
+      `\u{1F3AF} <b>TRADING HOURS LIVE \xB7 HIT TP2 (+100 pips)</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD \xB7 ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} \u2013 ${f(setup.zoneTop)}`,
+      `<b>TP2 Dicapai:</b> ${f(setup.tp2Price)} (Harga live: ${f(triggerPrice)})`,
+      `<b>Baki Sasaran:</b> TP3 ${f(setup.tp3Price)} (+150p) \xB7 SL ${f(setup.slPrice)}`,
+      `<b>Masa:</b> ${mytTime}`,
+      `<i>Setup kekal dikunci untuk TP3 atau SL.</i>`
+    ].join("\n");
+  }
+  if (type === "HIT_TP3") {
+    return [
+      `\u{1F3C6} <b>TRADING HOURS LIVE \xB7 HIT TP3 (+150 pips) \u2014 Setup Selesai</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD \xB7 ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} \u2013 ${f(setup.zoneTop)}`,
+      `<b>TP3 Dicapai:</b> ${f(setup.tp3Price)} (Harga live: ${f(triggerPrice)})`,
+      `<b>TP1 / TP2 / SL:</b> ${f(setup.tp1Price)} / ${f(setup.tp2Price)} / ${f(setup.slPrice)}`,
+      `<b>Masa:</b> ${mytTime}`,
+      `<i>Kunci dibuka \u2014 sistem kini mencari setup baharu.</i>`
+    ].join("\n");
+  }
+  const priorNote = reachedTp2 ? "Nota: Sebelum ini telah capai TP1 (+50p) & TP2 (+100p)." : reachedTp1 ? "Nota: Sebelum ini telah capai TP1 (+50p)." : "Nota: Belum sempat capai TP1.";
   return [
-    `\u23F0 <b>TRADING HOURS LIVE \xB7 Setup TH Baru</b>`,
+    `\u{1F6D1} <b>TRADING HOURS LIVE \xB7 HIT SL</b>`,
     ``,
-    `<b>Instrumen:</b> XAU/USD`,
-    `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)}`,
-    `<b>Tahap Risiko:</b> ${e(setup.tierLabel)}`,
+    `<b>Instrumen:</b> XAU/USD \xB7 ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
     `<b>Jenis:</b> ${e(setup.setupType)}`,
-    `<b>Level SNR:</b> ${e(setup.level.origin)} ${f(setup.level.price)}`,
-    `<b>Confirmation:</b> ${e(setup.confirmLabel)} MYT`,
-    `<b>Timing:</b> ${e(setup.thWindowLabel)}`,
-    `<b>Status:</b> ${e(setup.statusLabel)}`,
-    ``,
     `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} \u2013 ${f(setup.zoneTop)}`,
-    `<b>SL:</b> ${f(setup.slPrice)} (${setup.slPips} pip \xB7 wick + 20p)`,
-    `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) \xB7 <b>TP2:</b> ${f(setup.tp2Price)} (+100p) \xB7 <b>TP3:</b> ${f(setup.tp3Price)} (+150p)`,
-    `<b>Risiko:</b> ${setup.riskUscPer001.toFixed(2)} USC @ 0.01 lot`
+    `<b>SL Terkena:</b> ${f(setup.slPrice)} (Harga live: ${f(triggerPrice)})`,
+    `<b>TP1 / TP2 / TP3:</b> ${f(setup.tp1Price)} / ${f(setup.tp2Price)} / ${f(setup.tp3Price)}`,
+    `<b>Masa:</b> ${mytTime}`,
+    `<i>${priorNote} Kunci dibuka \u2014 sistem kini mencari setup baharu.</i>`
   ].join("\n");
 }
-async function notifyTelegramSetup(setup) {
-  if (!TELEGRAM_CONFIGURED) return;
-  if (!telegramTiers[setup.tier]) return;
-  if (telegramSentIds.has(setup.id)) return;
-  rememberTelegramSentId(setup.id);
-  await sendTelegramMessage(buildTelegramSetupMessage(setup));
+function buildWebPushPayload(event) {
+  const { setup, type, triggerPrice, reachedTp1, reachedTp2 } = event;
+  const f = (n) => n.toFixed(2);
+  if (type === "NEW_SETUP") {
+    return {
+      title: `\u23F0 Trading Hours Live \xB7 ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD ${setup.setupType} \xB7 Entry ${f(setup.zoneBottom)}\u2013${f(setup.zoneTop)} \xB7 SL ${f(setup.slPrice)} \xB7 TP1 ${f(setup.tp1Price)} \xB7 TP2 ${f(setup.tp2Price)} \xB7 TP3 ${f(setup.tp3Price)}`,
+      tag: event.dedupKey
+    };
+  }
+  if (type === "HIT_TP1") {
+    return {
+      title: `\u{1F3AF} HIT TP1 (+50p) \xB7 ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD kena TP1 ${f(setup.tp1Price)} (live ${f(triggerPrice)}) \xB7 Baki ke TP2 ${f(setup.tp2Price)} / TP3 ${f(setup.tp3Price)}`,
+      tag: event.dedupKey
+    };
+  }
+  if (type === "HIT_TP2") {
+    return {
+      title: `\u{1F3AF} HIT TP2 (+100p) \xB7 ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD kena TP2 ${f(setup.tp2Price)} (live ${f(triggerPrice)}) \xB7 Baki ke TP3 ${f(setup.tp3Price)}`,
+      tag: event.dedupKey
+    };
+  }
+  if (type === "HIT_TP3") {
+    return {
+      title: `\u{1F3C6} HIT TP3 (+150p) \xB7 ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD selesai TP3 ${f(setup.tp3Price)} (live ${f(triggerPrice)}) \xB7 Mencari setup baharu.`,
+      tag: event.dedupKey
+    };
+  }
+  const extra = reachedTp2 ? " (selepas TP2)" : reachedTp1 ? " (selepas TP1)" : "";
+  return {
+    title: `\u{1F6D1} HIT SL${extra} \xB7 ${setup.direction} (${setup.tierLabel})`,
+    body: `XAUUSD kena SL ${f(setup.slPrice)} (live ${f(triggerPrice)}) \xB7 Kunci dibuka untuk setup baharu.`,
+    tag: event.dedupKey
+  };
+}
+async function notifyLifecycleEvent(event) {
+  if (TELEGRAM_CONFIGURED && telegramTiers[event.tier] && !telegramSentIds.has(event.dedupKey)) {
+    rememberTelegramSentId(event.dedupKey);
+    await sendTelegramMessage(buildTelegramLifecycleMessage(event));
+  }
+  if (!sentSetupIds.has(event.dedupKey)) {
+    rememberSentId(event.dedupKey);
+    const push = buildWebPushPayload(event);
+    await broadcastWebPush(
+      {
+        title: push.title,
+        body: push.body,
+        tag: push.tag,
+        url: "/",
+        instrument: "XAU_USD",
+        riskTier: event.tier
+      },
+      { filterTier: event.tier }
+    );
+  }
 }
 var latestScan = null;
 var latestScanMode = "tradingview_oanda";
@@ -1568,13 +2226,12 @@ function getGoldPayload() {
     }
   };
 }
-function computeScan() {
+function computeRawScan() {
   const { payload, live } = getGoldPayload();
   if (!payload) return null;
   const nowMs = Date.now();
   const price = live && tvFeeds.XAU_USD.lastPrice ? tvFeeds.XAU_USD.lastPrice : (payload.bid + payload.ask) / 2;
   const scan = scanTradingHours(payload.candlesByTf, nowMs, price);
-  latestScan = scan;
   latestScanMode = live ? payload.mode : "simulation";
   scanCount++;
   const m1Last = scan.latestClosed.M1?.time ?? 0;
@@ -1582,41 +2239,31 @@ function computeScan() {
     lastM1CloseSeen = m1Last;
     m1ScanCount++;
   }
-  return { scan, payload, live };
+  return { scan, payload, live, price, nowMs };
 }
 var scanBusy = false;
 async function runBackgroundSetupScan() {
   if (scanBusy) return;
   scanBusy = true;
   try {
-    const result = computeScan();
+    const result = computeRawScan();
     if (!result) return;
-    const { scan, live } = result;
-    for (const tier of ["low", "medium", "high"]) {
-      const setup = scan.tiers[tier].setup;
-      if (!setup) continue;
-      if (setup.status === "TP1") continue;
-      if (!scannerInitialized || !live) {
-        rememberSentId(setup.id);
-        if (TELEGRAM_CONFIGURED && !telegramSentIds.has(setup.id)) rememberTelegramSentId(setup.id);
-        continue;
-      }
-      await notifyTelegramSetup(setup);
-      if (sentSetupIds.has(setup.id)) continue;
-      rememberSentId(setup.id);
-      await broadcastWebPush(
-        {
-          title: `\u23F0 Trading Hours Live \xB7 ${setup.direction} (${setup.tierLabel})`,
-          body: `XAUUSD ${setup.setupType} \xB7 Entry ${setup.zoneBottom.toFixed(2)}\u2013${setup.zoneTop.toFixed(2)} \xB7 SL ${setup.slPrice.toFixed(2)} \xB7 TP1 ${setup.tp1Price.toFixed(2)} \xB7 TP2 ${setup.tp2Price.toFixed(2)} \xB7 TP3 ${setup.tp3Price.toFixed(2)}`,
-          tag: setup.id,
-          url: "/",
-          instrument: "XAU_USD",
-          riskTier: setup.tier
-        },
-        { filterTier: setup.tier }
-      );
+    const { scan, payload, live, price, nowMs } = result;
+    if (!live) {
+      latestScan = lifecycleManager.overlayScan(scan, price);
+      return;
     }
-    if (live) scannerInitialized = true;
+    const reconciled = lifecycleManager.reconcile(
+      scan,
+      { price, bid: payload.bid, ask: payload.ask },
+      nowMs,
+      { seedOnly: !scannerInitialized }
+    );
+    latestScan = reconciled.scan;
+    scannerInitialized = true;
+    for (const event of reconciled.events) {
+      await notifyLifecycleEvent(event);
+    }
   } finally {
     scanBusy = false;
   }
@@ -1747,11 +2394,21 @@ function thStatusExtra() {
       tiers: scan ? Object.fromEntries(
         ["low", "medium", "high"].map((t) => {
           const s = scan.tiers[t].setup;
+          const tracked = lifecycleManager.getActive(t);
           return [
             t,
             s ? {
+              id: s.id,
               direction: s.direction,
               status: s.status,
+              statusLabel: s.statusLabel,
+              locked: Boolean(tracked),
+              lifecycleStatus: tracked?.lifecycleStatus ?? s.lifecycleStatus ?? null,
+              entered: tracked?.entered ?? Boolean(s.entered),
+              hitTp1: tracked?.hitTp1 ?? Boolean(s.hitTp1),
+              hitTp2: tracked?.hitTp2 ?? Boolean(s.hitTp2),
+              hitTp3: tracked?.hitTp3 ?? Boolean(s.hitTp3),
+              hitSl: tracked?.hitSl ?? Boolean(s.hitSl),
               type: s.setupType,
               confirm: s.confirmLabel,
               zone: [s.zoneBottom, s.zoneTop],
@@ -1759,20 +2416,41 @@ function thStatusExtra() {
               tp1: s.tp1Price,
               tp2: s.tp2Price,
               tp3: s.tp3Price
-            } : { status: "WAITING", stage: scan.tiers[t].stage, reason: scan.tiers[t].reason }
+            } : {
+              status: "WAITING",
+              locked: false,
+              stage: scan.tiers[t].stage,
+              reason: scan.tiers[t].reason
+            }
           ];
         })
-      ) : null
+      ) : null,
+      lifecycle: lifecycleManager.getSnapshot(10)
     }
   };
 }
 app.get("/api/th/scan", (_req, res) => {
-  const result = computeScan();
+  if (latestScan && Date.now() - latestScan.scannedAt < 2500) {
+    res.json({
+      ...latestScan,
+      mode: latestScanMode,
+      chartLevels: chartLevels(latestScan),
+      lifecycle: lifecycleManager.getSnapshot(8)
+    });
+    return;
+  }
+  const result = computeRawScan();
   if (!result) {
     res.status(503).json({ error: "Data pasaran belum sedia." });
     return;
   }
-  res.json({ ...result.scan, mode: result.live ? result.payload.mode : "simulation", chartLevels: chartLevels(result.scan) });
+  const overlaid = lifecycleManager.overlayScan(result.scan, result.price);
+  res.json({
+    ...overlaid,
+    mode: result.live ? result.payload.mode : "simulation",
+    chartLevels: chartLevels(overlaid),
+    lifecycle: lifecycleManager.getSnapshot(8)
+  });
 });
 app.get("/api/market/status", (_req, res) => {
   if (HAS_OANDA_KEY) {
@@ -1919,12 +2597,12 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, "dist");
-    if (fs.existsSync(distDir)) {
+    const distDir = path2.resolve(__dirname, "dist");
+    if (fs2.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get("*", (_req, res) => {
-        const indexPath = path.resolve(distDir, "index.html");
-        if (!indexPath.startsWith(distDir + path.sep)) {
+        const indexPath = path2.resolve(distDir, "index.html");
+        if (!indexPath.startsWith(distDir + path2.sep)) {
           res.status(403).end();
           return;
         }

@@ -13,6 +13,10 @@ import {
   type ThScanResult,
   type ThSetup,
 } from './src/lib/tradingHoursEngine.js';
+import {
+  SetupLifecycleManager,
+  type LifecycleEvent,
+} from './src/lib/setupLifecycle.js';
 import type {
   Candle,
   InstrumentId,
@@ -968,36 +972,158 @@ async function sendTelegramMessage(text: string): Promise<{ ok: boolean; message
   }
 }
 
-function buildTelegramSetupMessage(setup: ThSetup): string {
+const TRACKED_SETUPS_FILE = path.resolve(DATA_DIR, 'tracked-setups.json');
+const lifecycleManager = new SetupLifecycleManager({ storageFile: TRACKED_SETUPS_FILE });
+
+function buildTelegramLifecycleMessage(event: LifecycleEvent): string {
+  const { setup, type, triggerPrice, at, reachedTp1, reachedTp2 } = event;
   const dirEmoji = setup.direction === 'BUY' ? '🟢' : '🔴';
   const e = escapeTelegramHtml;
   const f = (n: number) => n.toFixed(2);
+  const mytTime = formatMyt(at, true) + ' MYT';
+
+  if (type === 'NEW_SETUP') {
+    return [
+      `⏰ <b>TRADING HOURS LIVE · Setup TH Baru (LOCKED)</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD`,
+      `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)}`,
+      `<b>Tahap Risiko:</b> ${e(setup.tierLabel)}`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Level SNR:</b> ${e(setup.level.origin)} ${f(setup.level.price)}`,
+      `<b>Confirmation:</b> ${e(setup.confirmLabel)} MYT`,
+      `<b>Timing:</b> ${e(setup.thWindowLabel)}`,
+      `<b>Status:</b> ${e(setup.statusLabel)}`,
+      ``,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} – ${f(setup.zoneTop)}`,
+      `<b>SL:</b> ${f(setup.slPrice)} (${setup.slPips} pip · wick + 20p)`,
+      `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) · <b>TP2:</b> ${f(setup.tp2Price)} (+100p) · <b>TP3:</b> ${f(setup.tp3Price)} (+150p)`,
+      `<b>Risiko:</b> ${setup.riskUscPer001.toFixed(2)} USC @ 0.01 lot`,
+      `<i>Setup dikunci sehingga kena TP3 atau SL sebelum setup baru dikeluarkan.</i>`,
+    ].join('\n');
+  }
+
+  if (type === 'HIT_TP1') {
+    return [
+      `🎯 <b>TRADING HOURS LIVE · HIT TP1 (+50 pips)</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD · ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} – ${f(setup.zoneTop)}`,
+      `<b>TP1 Dicapai:</b> ${f(setup.tp1Price)} (Harga live: ${f(triggerPrice)})`,
+      `<b>Baki Sasaran:</b> TP2 ${f(setup.tp2Price)} (+100p) · TP3 ${f(setup.tp3Price)} (+150p) · SL ${f(setup.slPrice)}`,
+      `<b>Masa:</b> ${mytTime}`,
+      `<i>Setup kekal dikunci untuk TP2/TP3 atau SL.</i>`,
+    ].join('\n');
+  }
+
+  if (type === 'HIT_TP2') {
+    return [
+      `🎯 <b>TRADING HOURS LIVE · HIT TP2 (+100 pips)</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD · ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} – ${f(setup.zoneTop)}`,
+      `<b>TP2 Dicapai:</b> ${f(setup.tp2Price)} (Harga live: ${f(triggerPrice)})`,
+      `<b>Baki Sasaran:</b> TP3 ${f(setup.tp3Price)} (+150p) · SL ${f(setup.slPrice)}`,
+      `<b>Masa:</b> ${mytTime}`,
+      `<i>Setup kekal dikunci untuk TP3 atau SL.</i>`,
+    ].join('\n');
+  }
+
+  if (type === 'HIT_TP3') {
+    return [
+      `🏆 <b>TRADING HOURS LIVE · HIT TP3 (+150 pips) — Setup Selesai</b>`,
+      ``,
+      `<b>Instrumen:</b> XAU/USD · ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
+      `<b>Jenis:</b> ${e(setup.setupType)}`,
+      `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} – ${f(setup.zoneTop)}`,
+      `<b>TP3 Dicapai:</b> ${f(setup.tp3Price)} (Harga live: ${f(triggerPrice)})`,
+      `<b>TP1 / TP2 / SL:</b> ${f(setup.tp1Price)} / ${f(setup.tp2Price)} / ${f(setup.slPrice)}`,
+      `<b>Masa:</b> ${mytTime}`,
+      `<i>Kunci dibuka — sistem kini mencari setup baharu.</i>`,
+    ].join('\n');
+  }
+
+  // HIT_SL
+  const priorNote = reachedTp2
+    ? 'Nota: Sebelum ini telah capai TP1 (+50p) & TP2 (+100p).'
+    : reachedTp1
+      ? 'Nota: Sebelum ini telah capai TP1 (+50p).'
+      : 'Nota: Belum sempat capai TP1.';
   return [
-    `⏰ <b>TRADING HOURS LIVE · Setup TH Baru</b>`,
+    `🛑 <b>TRADING HOURS LIVE · HIT SL</b>`,
     ``,
-    `<b>Instrumen:</b> XAU/USD`,
-    `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)}`,
-    `<b>Tahap Risiko:</b> ${e(setup.tierLabel)}`,
+    `<b>Instrumen:</b> XAU/USD · ${dirEmoji} ${e(setup.direction)} (${e(setup.tierLabel)})`,
     `<b>Jenis:</b> ${e(setup.setupType)}`,
-    `<b>Level SNR:</b> ${e(setup.level.origin)} ${f(setup.level.price)}`,
-    `<b>Confirmation:</b> ${e(setup.confirmLabel)} MYT`,
-    `<b>Timing:</b> ${e(setup.thWindowLabel)}`,
-    `<b>Status:</b> ${e(setup.statusLabel)}`,
-    ``,
     `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} – ${f(setup.zoneTop)}`,
-    `<b>SL:</b> ${f(setup.slPrice)} (${setup.slPips} pip · wick + 20p)`,
-    `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) · <b>TP2:</b> ${f(setup.tp2Price)} (+100p) · <b>TP3:</b> ${f(setup.tp3Price)} (+150p)`,
-    `<b>Risiko:</b> ${setup.riskUscPer001.toFixed(2)} USC @ 0.01 lot`,
+    `<b>SL Terkena:</b> ${f(setup.slPrice)} (Harga live: ${f(triggerPrice)})`,
+    `<b>TP1 / TP2 / TP3:</b> ${f(setup.tp1Price)} / ${f(setup.tp2Price)} / ${f(setup.tp3Price)}`,
+    `<b>Masa:</b> ${mytTime}`,
+    `<i>${priorNote} Kunci dibuka — sistem kini mencari setup baharu.</i>`,
   ].join('\n');
 }
 
-async function notifyTelegramSetup(setup: ThSetup): Promise<void> {
-  if (!TELEGRAM_CONFIGURED) return;
-  if (!telegramTiers[setup.tier]) return;
-  if (telegramSentIds.has(setup.id)) return;
-  // Mark before sending so the same setup ID is never sent twice, even if a later scan overlaps
-  rememberTelegramSentId(setup.id);
-  await sendTelegramMessage(buildTelegramSetupMessage(setup));
+function buildWebPushPayload(event: LifecycleEvent): { title: string; body: string; tag: string } {
+  const { setup, type, triggerPrice, reachedTp1, reachedTp2 } = event;
+  const f = (n: number) => n.toFixed(2);
+  if (type === 'NEW_SETUP') {
+    return {
+      title: `⏰ Trading Hours Live · ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD ${setup.setupType} · Entry ${f(setup.zoneBottom)}–${f(setup.zoneTop)} · SL ${f(setup.slPrice)} · TP1 ${f(setup.tp1Price)} · TP2 ${f(setup.tp2Price)} · TP3 ${f(setup.tp3Price)}`,
+      tag: event.dedupKey,
+    };
+  }
+  if (type === 'HIT_TP1') {
+    return {
+      title: `🎯 HIT TP1 (+50p) · ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD kena TP1 ${f(setup.tp1Price)} (live ${f(triggerPrice)}) · Baki ke TP2 ${f(setup.tp2Price)} / TP3 ${f(setup.tp3Price)}`,
+      tag: event.dedupKey,
+    };
+  }
+  if (type === 'HIT_TP2') {
+    return {
+      title: `🎯 HIT TP2 (+100p) · ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD kena TP2 ${f(setup.tp2Price)} (live ${f(triggerPrice)}) · Baki ke TP3 ${f(setup.tp3Price)}`,
+      tag: event.dedupKey,
+    };
+  }
+  if (type === 'HIT_TP3') {
+    return {
+      title: `🏆 HIT TP3 (+150p) · ${setup.direction} (${setup.tierLabel})`,
+      body: `XAUUSD selesai TP3 ${f(setup.tp3Price)} (live ${f(triggerPrice)}) · Mencari setup baharu.`,
+      tag: event.dedupKey,
+    };
+  }
+  const extra = reachedTp2 ? ' (selepas TP2)' : reachedTp1 ? ' (selepas TP1)' : '';
+  return {
+    title: `🛑 HIT SL${extra} · ${setup.direction} (${setup.tierLabel})`,
+    body: `XAUUSD kena SL ${f(setup.slPrice)} (live ${f(triggerPrice)}) · Kunci dibuka untuk setup baharu.`,
+    tag: event.dedupKey,
+  };
+}
+
+async function notifyLifecycleEvent(event: LifecycleEvent): Promise<void> {
+  if (TELEGRAM_CONFIGURED && telegramTiers[event.tier] && !telegramSentIds.has(event.dedupKey)) {
+    rememberTelegramSentId(event.dedupKey);
+    await sendTelegramMessage(buildTelegramLifecycleMessage(event));
+  }
+
+  if (!sentSetupIds.has(event.dedupKey)) {
+    rememberSentId(event.dedupKey);
+    const push = buildWebPushPayload(event);
+    await broadcastWebPush(
+      {
+        title: push.title,
+        body: push.body,
+        tag: push.tag,
+        url: '/',
+        instrument: 'XAU_USD',
+        riskTier: event.tier,
+      },
+      { filterTier: event.tier }
+    );
+  }
 }
 
 let latestScan: ThScanResult | null = null;
@@ -1028,13 +1154,12 @@ function getGoldPayload(): { payload: MultiTfResponse | null; live: boolean } {
   };
 }
 
-function computeScan(): { scan: ThScanResult; payload: MultiTfResponse; live: boolean } | null {
+function computeRawScan(): { scan: ThScanResult; payload: MultiTfResponse; live: boolean; price: number; nowMs: number } | null {
   const { payload, live } = getGoldPayload();
   if (!payload) return null;
   const nowMs = Date.now();
   const price = live && tvFeeds.XAU_USD.lastPrice ? tvFeeds.XAU_USD.lastPrice : (payload.bid + payload.ask) / 2;
   const scan = scanTradingHours(payload.candlesByTf, nowMs, price);
-  latestScan = scan;
   latestScanMode = live ? payload.mode : 'simulation';
   scanCount++;
   const m1Last = scan.latestClosed.M1?.time ?? 0;
@@ -1042,7 +1167,7 @@ function computeScan(): { scan: ThScanResult; payload: MultiTfResponse; live: bo
     lastM1CloseSeen = m1Last;
     m1ScanCount++;
   }
-  return { scan, payload, live };
+  return { scan, payload, live, price, nowMs };
 }
 
 let scanBusy = false;
@@ -1050,35 +1175,26 @@ async function runBackgroundSetupScan(): Promise<void> {
   if (scanBusy) return;
   scanBusy = true;
   try {
-    const result = computeScan();
+    const result = computeRawScan();
     if (!result) return;
-    const { scan, live } = result;
-    for (const tier of ['low', 'medium', 'high'] as RiskTier[]) {
-      const setup = scan.tiers[tier].setup;
-      if (!setup) continue;
-      if (setup.status === 'TP1') continue;
-      if (!scannerInitialized || !live) {
-        // Seed currently active setup IDs on first live scan so we don't spam stale setups
-        rememberSentId(setup.id);
-        if (TELEGRAM_CONFIGURED && !telegramSentIds.has(setup.id)) rememberTelegramSentId(setup.id);
-        continue;
-      }
-      await notifyTelegramSetup(setup);
-      if (sentSetupIds.has(setup.id)) continue;
-      rememberSentId(setup.id);
-      await broadcastWebPush(
-        {
-          title: `⏰ Trading Hours Live · ${setup.direction} (${setup.tierLabel})`,
-          body: `XAUUSD ${setup.setupType} · Entry ${setup.zoneBottom.toFixed(2)}–${setup.zoneTop.toFixed(2)} · SL ${setup.slPrice.toFixed(2)} · TP1 ${setup.tp1Price.toFixed(2)} · TP2 ${setup.tp2Price.toFixed(2)} · TP3 ${setup.tp3Price.toFixed(2)}`,
-          tag: setup.id,
-          url: '/',
-          instrument: 'XAU_USD',
-          riskTier: setup.tier,
-        },
-        { filterTier: setup.tier }
-      );
+    const { scan, payload, live, price, nowMs } = result;
+    if (!live) {
+      latestScan = lifecycleManager.overlayScan(scan, price);
+      return;
     }
-    if (live) scannerInitialized = true;
+
+    const reconciled = lifecycleManager.reconcile(
+      scan,
+      { price, bid: payload.bid, ask: payload.ask },
+      nowMs,
+      { seedOnly: !scannerInitialized }
+    );
+    latestScan = reconciled.scan;
+    scannerInitialized = true;
+
+    for (const event of reconciled.events) {
+      await notifyLifecycleEvent(event);
+    }
   } finally {
     scanBusy = false;
   }
@@ -1237,12 +1353,22 @@ function thStatusExtra() {
         ? Object.fromEntries(
             (['low', 'medium', 'high'] as RiskTier[]).map((t) => {
               const s = scan.tiers[t].setup;
+              const tracked = lifecycleManager.getActive(t);
               return [
                 t,
                 s
                   ? {
+                      id: s.id,
                       direction: s.direction,
                       status: s.status,
+                      statusLabel: s.statusLabel,
+                      locked: Boolean(tracked),
+                      lifecycleStatus: tracked?.lifecycleStatus ?? s.lifecycleStatus ?? null,
+                      entered: tracked?.entered ?? Boolean(s.entered),
+                      hitTp1: tracked?.hitTp1 ?? Boolean(s.hitTp1),
+                      hitTp2: tracked?.hitTp2 ?? Boolean(s.hitTp2),
+                      hitTp3: tracked?.hitTp3 ?? Boolean(s.hitTp3),
+                      hitSl: tracked?.hitSl ?? Boolean(s.hitSl),
                       type: s.setupType,
                       confirm: s.confirmLabel,
                       zone: [s.zoneBottom, s.zoneTop],
@@ -1251,22 +1377,43 @@ function thStatusExtra() {
                       tp2: s.tp2Price,
                       tp3: s.tp3Price,
                     }
-                  : { status: 'WAITING', stage: scan.tiers[t].stage, reason: scan.tiers[t].reason },
+                  : {
+                      status: 'WAITING',
+                      locked: false,
+                      stage: scan.tiers[t].stage,
+                      reason: scan.tiers[t].reason,
+                    },
               ];
             })
           )
         : null,
+      lifecycle: lifecycleManager.getSnapshot(10),
     },
   };
 }
 
 app.get('/api/th/scan', (_req: Request, res: Response) => {
-  const result = computeScan();
+  if (latestScan && Date.now() - latestScan.scannedAt < 2_500) {
+    res.json({
+      ...latestScan,
+      mode: latestScanMode,
+      chartLevels: chartLevels(latestScan),
+      lifecycle: lifecycleManager.getSnapshot(8),
+    });
+    return;
+  }
+  const result = computeRawScan();
   if (!result) {
     res.status(503).json({ error: 'Data pasaran belum sedia.' });
     return;
   }
-  res.json({ ...result.scan, mode: result.live ? result.payload.mode : 'simulation', chartLevels: chartLevels(result.scan) });
+  const overlaid = lifecycleManager.overlayScan(result.scan, result.price);
+  res.json({
+    ...overlaid,
+    mode: result.live ? result.payload.mode : 'simulation',
+    chartLevels: chartLevels(overlaid),
+    lifecycle: lifecycleManager.getSnapshot(8),
+  });
 });
 
 app.get('/api/market/status', (_req: Request, res: Response) => {

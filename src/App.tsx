@@ -25,7 +25,8 @@ import {
   type NotificationPermissionState,
 } from './utils/notifications';
 
-type ScanResponse = ThScanResult & { mode: string; chartLevels: SnrLevel[] };
+import type { LifecycleSnapshot } from './lib/setupLifecycle';
+type ScanResponse = ThScanResult & { mode: string; chartLevels: SnrLevel[]; lifecycle?: LifecycleSnapshot };
 
 const STORAGE_PREFS = 'trading_hours_live_prefs_v1';
 const TIERS: readonly RiskTier[] = ['low', 'medium', 'high'];
@@ -122,20 +123,65 @@ export default function App() {
         const current = new Set<string>();
         for (const t of TIERS) {
           const s = data.tiers[t].setup;
-          if (s) current.add(s.id);
+          if (s) {
+            current.add(s.id + '::NEW');
+            if (s.hitTp1) current.add(s.id + '::TP1');
+            if (s.hitTp2) current.add(s.id + '::TP2');
+          }
+        }
+        for (const r of data.lifecycle?.recentResolved ?? []) {
+          current.add(r.id + '::' + r.outcome);
         }
         if (seenIds.current === null) {
           seenIds.current = current;
         } else {
           for (const t of TIERS) {
             const s = data.tiers[t].setup;
-            if (s && !seenIds.current.has(s.id)) {
-              seenIds.current.add(s.id);
+            if (!s) continue;
+            const allowNotify = pushPrefs.enabled && pushPrefs.tiers[t];
+            if (!seenIds.current.has(s.id + '::NEW')) {
+              seenIds.current.add(s.id + '::NEW');
               toast(
                 `⏰ Setup TH ${s.direction} · ${s.tierLabel}`,
                 `${s.setupType} · Entry ${s.zoneBottom.toFixed(2)}–${s.zoneTop.toFixed(2)} · SL ${s.slPrice.toFixed(2)} · TP1 ${s.tp1Price.toFixed(2)}`,
-                pushPrefs.enabled && pushPrefs.tiers[t]
+                allowNotify
               );
+            }
+            if (s.hitTp1 && !seenIds.current.has(s.id + '::TP1')) {
+              seenIds.current.add(s.id + '::TP1');
+              toast(
+                `🎯 HIT TP1 (+50p) · ${s.direction} (${s.tierLabel})`,
+                `TP1 ${s.tp1Price.toFixed(2)} dicapai · baki ke TP2 ${s.tp2Price.toFixed(2)} / TP3 ${s.tp3Price.toFixed(2)}`,
+                allowNotify
+              );
+            }
+            if (s.hitTp2 && !seenIds.current.has(s.id + '::TP2')) {
+              seenIds.current.add(s.id + '::TP2');
+              toast(
+                `🎯 HIT TP2 (+100p) · ${s.direction} (${s.tierLabel})`,
+                `TP2 ${s.tp2Price.toFixed(2)} dicapai · baki ke TP3 ${s.tp3Price.toFixed(2)}`,
+                allowNotify
+              );
+            }
+          }
+          for (const r of data.lifecycle?.recentResolved ?? []) {
+            const key = r.id + '::' + r.outcome;
+            if (!seenIds.current.has(key)) {
+              seenIds.current.add(key);
+              const allowNotify = pushPrefs.enabled && pushPrefs.tiers[r.tier];
+              if (r.outcome === 'HIT_TP3') {
+                toast(
+                  `🏆 HIT TP3 (+150p) · ${r.direction} (${r.tier.toUpperCase()})`,
+                  `Setup selesai pada ${r.triggerPrice.toFixed(2)} · kunci dibuka untuk setup baharu.`,
+                  allowNotify
+                );
+              } else if (r.outcome === 'HIT_SL') {
+                toast(
+                  `🛑 HIT SL · ${r.direction} (${r.tier.toUpperCase()})`,
+                  `SL ${r.slPrice.toFixed(2)} terkena (live ${r.triggerPrice.toFixed(2)}) · kunci dibuka untuk setup baharu.`,
+                  allowNotify
+                );
+              }
             }
           }
         }
@@ -351,7 +397,14 @@ export default function App() {
                   {s ? (
                     <>
                       <div className="mt-2 text-[11px] text-[#475569]"><span className="font-medium text-[#0F172A]">{s.setupType}</span> · {s.level.origin} <span className="font-mono">{s.level.price.toFixed(2)}</span></div>
-                      <div className="mt-1 text-[11px] font-medium text-[#1E3A8A]">{s.statusLabel}</div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        {s.locked && (
+                          <span className="inline-flex items-center rounded bg-[#EEF2FF] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#1E3A8A]">
+                            {s.hitTp2 ? 'HIT TP2 ✓' : s.hitTp1 ? 'HIT TP1 ✓' : s.entered ? 'LOCKED · RUNNING' : 'LOCKED · WAITING ENTRY'}
+                          </span>
+                        )}
+                        <span className="text-[11px] font-medium text-[#1E3A8A]">{s.statusLabel}</span>
+                      </div>
                       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-[#F1F5F9] pt-3 font-mono text-xs tabular-nums">
                         <div><dt className="font-sans text-[11px] text-[#64748B]">Kawasan Entry</dt><dd className="font-semibold text-[#1E3A8A]">{s.zoneBottom.toFixed(2)} – {s.zoneTop.toFixed(2)}</dd></div>
                         <div><dt className="font-sans text-[11px] text-[#64748B]">Jarak live</dt><dd>{s.inZone ? 'Dalam kawasan' : `${s.distancePips} pip`}</dd></div>
@@ -377,6 +430,29 @@ export default function App() {
               );
             })}
           </div>
+          {scan?.lifecycle && scan.lifecycle.recentResolved.length > 0 && (
+            <div className="rounded-lg border border-[#E2E8F0] bg-white p-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Sejarah Setup Selesai (TP / SL)</div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {scan.lifecycle.recentResolved.slice(0, 6).map((r) => (
+                  <div key={r.id + r.resolvedAt} className="inline-flex items-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[11px]">
+                    <span className="font-semibold uppercase text-[#475569]">{r.tier}</span>
+                    <span className={`font-mono font-bold ${r.direction === 'BUY' ? 'text-[#1D4ED8]' : 'text-[#BE185D]'}`}>{r.direction}</span>
+                    <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      r.outcome === 'HIT_TP3'
+                        ? 'bg-[#DCFCE7] text-[#15803D]'
+                        : r.outcome === 'HIT_SL'
+                          ? 'bg-[#FEE2E2] text-[#B91C1C]'
+                          : 'bg-[#F1F5F9] text-[#475569]'
+                    }`}>
+                      {r.outcome === 'HIT_TP3' ? 'HIT TP3 🏆' : r.outcome === 'HIT_SL' ? 'HIT SL 🛑' : 'TERLEPAS'}
+                    </span>
+                    <span className="font-mono text-[#64748B]">@{r.triggerPrice.toFixed(2)} · {formatMyt(r.resolvedAt)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       </main>
 

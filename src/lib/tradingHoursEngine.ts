@@ -600,6 +600,16 @@ export interface ThSetup {
   h4Aligned: boolean;
   riskUscPer001: number;
   createdAt: number;
+  /** Server-side lifecycle lock metadata (populated when tracked by SetupLifecycleManager) */
+  locked?: boolean;
+  lifecycleStatus?: 'LOCKED_WAITING_ENTRY' | 'LOCKED_RUNNING' | 'HIT_TP1' | 'HIT_TP2' | 'HIT_TP3' | 'HIT_SL' | 'MISSED';
+  entered?: boolean;
+  filledAt?: number | null;
+  hitTp1?: boolean;
+  hitTp2?: boolean;
+  hitTp3?: boolean;
+  hitSl?: boolean;
+  lockedAt?: number;
 }
 
 export interface TierResult {
