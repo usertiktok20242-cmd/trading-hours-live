@@ -463,6 +463,7 @@ export interface SessionLevels {
   prevDayLow: number | null;
   dayHigh: number | null;
   dayLow: number | null;
+  dayOpen: number | null;
   h1Open: number | null;
 }
 
@@ -489,7 +490,14 @@ export function computeSessionLevels(data: ThCandles, nowMs: number): SessionLev
   const d1 = data.D1 ?? [];
   const prev = d1.length >= 2 ? d1[d1.length - 2] : null;
   const h1 = data.H1 ?? [];
+  const curDay = d1.length >= 1 ? d1[d1.length - 1] : null;
+  let dayOpen: number | null = curDay ? curDay.open : null;
+  if (dayOpen === null) {
+    const first = m15.find((c) => c.time >= dayStart);
+    dayOpen = first ? first.open : null;
+  }
   return {
+    dayOpen,
     asiaHigh,
     asiaLow,
     prevDayHigh: prev ? prev.high : null,
@@ -548,7 +556,14 @@ export const TIER_CONFIG: Record<RiskTier, TierConfig> = {
   },
 };
 
-export type SetupStatus = 'WAITING' | 'ACTIVE' | 'IN_ZONE' | 'TP1' | 'TP2' | 'INVALID';
+export type SetupStatus = 'WAITING' | 'ACTIVE' | 'IN_ZONE' | 'TP1' | 'TP2' | 'TP3' | 'INVALID';
+
+export type CscSetupKind =
+  | 'H1_BO_PULLBACK_SNR_JAM_LAMA'
+  | 'CONTI_2ND_MOVE'
+  | 'REVERSAL_RBS_SBR_2ND_ENTRY'
+  | 'STEP_LADDER_SBR_RBS'
+  | 'REJECTION_SNR';
 
 export interface ThSetup {
   id: string;
@@ -571,9 +586,13 @@ export interface ThSetup {
   slPrice: number;
   tp1Price: number;
   tp2Price: number;
+  tp3Price: number;
   slPips: number;
   tp1Pips: number;
   tp2Pips: number;
+  tp3Pips: number;
+  setupKind: CscSetupKind;
+  trendSource: string;
   status: SetupStatus;
   statusLabel: string;
   distancePips: number; // live distance from price to entry area (0 if inside)
@@ -607,6 +626,109 @@ export interface ThScanResult {
   levels: SnrLevel[];
   tiers: Record<RiskTier, TierResult>;
   latestClosed: Partial<Record<Timeframe, { time: number; close: number } | null>>;
+  trend: TrendInfo;
+  hourlyPath: HourlyPath;
+}
+
+export interface TrendInfo {
+  bias: Bias;
+  direction: ThDirection | null;
+  source: string;
+  label: string;
+}
+
+export interface HourlyPath {
+  hourLabel: string;
+  path: 'OHLC' | 'OLHC' | 'UNDETERMINED';
+  pathLabel: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  highTime: number | null;
+  lowTime: number | null;
+  sourceTf: 'M1' | 'M5' | null;
+  bullish: boolean | null;
+}
+
+export const OVERLAP_USD = 3.0; // tiers must not share a level / overlapping entry zone within $3.00 (30 pips)
+
+/** Active HTF trend: H4 bias; if H4 sideways -> H1 bias; if H1 sideways -> latest H1 BOS direction. */
+export function resolveTrend(h4: StructureResult, h1: StructureResult): TrendInfo {
+  let bias: Bias = 'SIDEWAYS';
+  let source = 'Tiada trend jelas (H4 & H1 sideways)';
+  if (h4.bias !== 'SIDEWAYS') {
+    bias = h4.bias;
+    source = 'Struktur H4 ' + h4.label;
+  } else if (h1.bias !== 'SIDEWAYS') {
+    bias = h1.bias;
+    source = 'Struktur H1 ' + h1.label + ' (H4 sideways)';
+  } else if (h1.lastEvent) {
+    bias = h1.lastEvent.startsWith('BOS BUY') ? 'BULLISH' : 'BEARISH';
+    source = 'BO H1 terkini: ' + h1.lastEvent;
+  }
+  const direction: ThDirection | null = bias === 'BULLISH' ? 'BUY' : bias === 'BEARISH' ? 'SELL' : null;
+  const label = (bias === 'BULLISH' ? 'Trend BUY' : bias === 'BEARISH' ? 'Trend SELL' : 'Sideways') + ' · ' + source;
+  return { bias, direction, source, label };
+}
+
+/** OHLC vs OLHC path of the current H1 candle, from the timestamps of the hour's high & low on M1 (fallback M5). */
+export function computeHourlyPath(data: ThCandles, nowMs: number): HourlyPath {
+  const h1 = data.H1 ?? [];
+  const cur = h1[h1.length - 1];
+  const hourStart = cur ? cur.time : Math.floor(nowMs / TF_MS.H1) * TF_MS.H1;
+  let sourceTf: 'M1' | 'M5' | null = null;
+  let bars = (data.M1 ?? []).filter((c) => c.time >= hourStart && c.time < hourStart + TF_MS.H1);
+  if (bars.length > 0) sourceTf = 'M1';
+  else {
+    bars = (data.M5 ?? []).filter((c) => c.time >= hourStart && c.time < hourStart + TF_MS.H1);
+    if (bars.length > 0) sourceTf = 'M5';
+  }
+  const open = cur ? cur.open : bars[0]?.open ?? null;
+  let high: number | null = cur ? cur.high : null;
+  let low: number | null = cur ? cur.low : null;
+  let highTime: number | null = null;
+  let lowTime: number | null = null;
+  for (const b of bars) {
+    if (high === null || b.high > high) high = b.high;
+    if (low === null || b.low < low) low = b.low;
+  }
+  if (high !== null) {
+    const hb = bars.find((b) => b.high >= (high as number) - 1e-9);
+    highTime = hb ? hb.time : null;
+  }
+  if (low !== null) {
+    const lb = bars.find((b) => b.low <= (low as number) + 1e-9);
+    lowTime = lb ? lb.time : null;
+  }
+  let path: HourlyPath['path'] = 'UNDETERMINED';
+  if (highTime !== null && lowTime !== null && highTime !== lowTime) path = highTime < lowTime ? 'OHLC' : 'OLHC';
+  const close = cur ? cur.close : bars.length ? bars[bars.length - 1].close : null;
+  return {
+    hourLabel: formatMyt(hourStart),
+    path,
+    pathLabel:
+      path === 'OHLC'
+        ? 'OHLC · Open → High → Low → Close (high dahulu)'
+        : path === 'OLHC'
+        ? 'OLHC · Open → Low → High → Close (low dahulu)'
+        : 'Belum jelas (high & low dalam candle sama)',
+    open,
+    high,
+    low,
+    close,
+    highTime,
+    lowTime,
+    sourceTf,
+    bullish: open !== null && close !== null ? close >= open : null,
+  };
+}
+
+function overlaps(a: ThSetup, b: ThSetup): boolean {
+  if (Math.abs(a.level.price - b.level.price) <= OVERLAP_USD) return true;
+  // entry zones overlap or are within $3 of each other
+  const gap = Math.max(a.zoneBottom, b.zoneBottom) - Math.min(a.zoneTop, b.zoneTop);
+  return gap < OVERLAP_USD;
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -714,12 +836,35 @@ export function scanTradingHours(data: ThCandles, nowMs: number, livePrice?: num
     latestClosed[tf] = last ? { time: last.time, close: last.close } : null;
   }
 
+  const trend = resolveTrend(h4, h1);
+  const hourlyPath = computeHourlyPath(data, nowMs);
+  const h1All = data.H1 ?? [];
+
+  // Collect valid, trend-aligned setups per tier (latest first), then assign top-down so tiers never overlap.
   const tiers = {} as Record<RiskTier, TierResult>;
+  const claimed: ThSetup[] = [];
   for (const tier of ['low', 'medium', 'high'] as RiskTier[]) {
-    tiers[tier] = scanTier(TIER_CONFIG[tier], data, levels, h4, nowMs, price, window, h1.bias);
+    const res = scanTier(TIER_CONFIG[tier], data, levels, h4, nowMs, price, window, trend, h1All, h1Closed);
+    const distinct = res.valid.find((s) => !claimed.some((c) => overlaps(c, s)));
+    if (distinct) {
+      claimed.push(distinct);
+      res.result.setup = distinct;
+      res.result.stage = distinct.statusLabel;
+      res.result.reason = distinct.setupType + ' @ ' + distinct.level.origin + ' ' + distinct.level.price.toFixed(2);
+      res.result.steps[2] = { ...res.result.steps[2], done: true, time: distinct.confirmTime };
+      res.result.steps[3] = { ...res.result.steps[3], done: true, time: distinct.confirmCloseTime };
+    } else if (res.valid.length > 0) {
+      const clash = claimed.find((c) => overlaps(c, res.valid[0]));
+      res.result.setup = null;
+      res.result.reason =
+        'Setup ' + res.valid[0].direction + ' @ ' + res.valid[0].level.price.toFixed(2) +
+        ' bertindih dengan setup ' + (clash ? clash.tierLabel + ' @ ' + clash.level.price.toFixed(2) : 'tahap lebih tinggi') +
+        ' (dalam $3.00) — tunggu setup berasingan.';
+    }
+    tiers[tier] = res.result;
   }
 
-  return { scannedAt: nowMs, price, h4, h1, m15, m5, window, session, sessionLevels, levels, tiers, latestClosed };
+  return { scannedAt: nowMs, price, h4, h1, m15, m5, window, session, sessionLevels, levels, tiers, latestClosed, trend, hourlyPath };
 }
 
 function scanTier(
@@ -730,8 +875,10 @@ function scanTier(
   nowMs: number,
   price: number,
   window: ThWindowStatus,
-  h1Bias: Bias
-): TierResult {
+  trend: TrendInfo,
+  h1All: Candle[],
+  h1Closed: Candle[]
+): { result: TierResult; valid: ThSetup[] } {
   const confirmTf = cfg.confirmTf;
   const closed = closedCandles(data[confirmTf], confirmTf, nowMs);
   const tierLevels = allLevels.filter((l) => cfg.levelTfs.includes(l.sourceTf));
@@ -749,8 +896,9 @@ function scanTier(
 
   const base = { tier: cfg.tier, tierLabel: cfg.label, subtitle: cfg.subtitle, steps, nearestLevel };
 
+  const valid: ThSetup[] = [];
   if (closed.length < 5 || tierLevels.length === 0) {
-    return { ...base, setup: null, stage: 'Menunggu data', reason: 'Data candle / level SNR belum mencukupi.' };
+    return { result: { ...base, setup: null, stage: 'Menunggu data', reason: 'Data candle / level SNR belum mencukupi.' }, valid };
   }
 
   const candidates = detectConfirmations(closed, tierLevels, nowMs - cfg.lookbackMs);
@@ -765,12 +913,13 @@ function scanTier(
     const closeTime = c.time + TF_MS[confirmTf];
     const dir = cand.direction;
 
-    // H4 alignment (Low Risk tier follows the official v2 rule: direction from H4 structure)
-    // H4 structure gives direction; when H4 is sideways, fall back to H1 structure
-    const dirBias: Bias = h4.bias !== 'SIDEWAYS' ? h4.bias : h1Bias;
-    const aligned = (dir === 'BUY' && dirBias === 'BULLISH') || (dir === 'SELL' && dirBias === 'BEARISH');
-    if (cfg.requireH4Alignment && !aligned) {
-      lastRejectReason = 'Confirmation ' + dir + ' ' + formatMyt(c.time) + ' tidak selaras arah H4 (' + h4.label + ').';
+    // Trend-only: every tier must follow the active HTF trend
+    const aligned = trend.direction !== null && dir === trend.direction;
+    if (!aligned) {
+      lastRejectReason =
+        trend.direction === null
+          ? 'Tiada trend HTF jelas — setup ' + dir + ' ' + formatMyt(c.time) + ' tidak diambil (setup ikut trend sahaja).'
+          : 'Confirmation ' + dir + ' ' + formatMyt(c.time) + ' lawan trend (' + trend.label + ') — ditolak.';
       continue;
     }
 
@@ -808,6 +957,7 @@ function scanTier(
     const slPrice = dir === 'BUY' ? round2(Math.min(wick, zoneBottom) - 2.0) : round2(Math.max(wick, zoneTop) + 2.0);
     const tp1Price = dir === 'BUY' ? round2(entryPrice + 5.0) : round2(entryPrice - 5.0);
     const tp2Price = dir === 'BUY' ? round2(entryPrice + 10.0) : round2(entryPrice - 10.0);
+    const tp3Price = dir === 'BUY' ? round2(entryPrice + 15.0) : round2(entryPrice - 15.0);
 
     // Invalidation: M15 BODY close beyond the level (v2 §8.1). M5/M1 breaks do not invalidate.
     let invalid = false;
@@ -828,16 +978,19 @@ function scanTier(
     let touched = false;
     let tp1 = false;
     let tp2 = false;
+    let tp3 = false;
     for (let k = cand.index + 1; k < closed.length; k++) {
       const x = closed[k];
       if (dir === 'SELL') {
         if (x.high >= zoneBottom) touched = true;
         if (touched && x.low <= tp1Price) tp1 = true;
         if (touched && x.low <= tp2Price) tp2 = true;
+        if (touched && x.low <= tp3Price) tp3 = true;
       } else {
         if (x.low <= zoneTop) touched = true;
         if (touched && x.high >= tp1Price) tp1 = true;
         if (touched && x.high >= tp2Price) tp2 = true;
+        if (touched && x.high >= tp3Price) tp3 = true;
       }
     }
     const inZone = price >= zoneBottom && price <= zoneTop;
@@ -845,9 +998,10 @@ function scanTier(
     if (dir === 'BUY' && price <= zoneTop) touched = true;
     if (touched && ((dir === 'SELL' && price <= tp1Price) || (dir === 'BUY' && price >= tp1Price))) tp1 = true;
     if (touched && ((dir === 'SELL' && price <= tp2Price) || (dir === 'BUY' && price >= tp2Price))) tp2 = true;
+    if (touched && ((dir === 'SELL' && price <= tp3Price) || (dir === 'BUY' && price >= tp3Price))) tp3 = true;
 
-    if (tp2) {
-      lastRejectReason = 'Setup ' + dir + ' ' + formatMyt(c.time) + ' sudah selesai (TP2).';
+    if (tp3) {
+      lastRejectReason = 'Setup ' + dir + ' ' + formatMyt(c.time) + ' sudah selesai (TP3).';
       continue;
     }
     // Ran away without pullback: price passed TP1 before ever returning to the zone → missed, don't chase
@@ -866,9 +1020,12 @@ function scanTier(
 
     let status: SetupStatus = 'ACTIVE';
     let statusLabel = 'AKTIF · tunggu pullback ke kawasan entry';
-    if (tp1) {
+    if (tp2) {
+      status = 'TP2';
+      statusLabel = 'TP2 dicapai · baki ke TP3';
+    } else if (tp1) {
       status = 'TP1';
-      statusLabel = 'TP1 dicapai · baki ke TP2, alih SL ke BE+10 pips';
+      statusLabel = 'TP1 dicapai · baki ke TP2/TP3, alih SL ke BE+10 pips';
     } else if (inZone) {
       status = 'IN_ZONE';
       statusLabel = 'HARGA DALAM KAWASAN ENTRY';
@@ -881,12 +1038,16 @@ function scanTier(
       inZone ? 0 : dir === 'SELL' ? pips(price, zoneBottom) : pips(price, zoneTop);
     const slPips = pips(dir === 'SELL' ? zoneTop : zoneBottom, slPrice);
 
+    const cls = classifyCscSetup(dir, cand.level, c, closeTime, cand.index, closed, candidates, h1All, h1Closed, allLevels, secondMovement || earlier.length > 0);
+
     const setup: ThSetup = {
       id: 'TH-' + cfg.tier.toUpperCase() + '-' + dir + '-' + confirmTf + '-' + c.time + '-' + L.toFixed(2),
       tier: cfg.tier,
       tierLabel: cfg.label,
       direction: dir,
-      setupType,
+      setupType: cls.label,
+      setupKind: cls.kind,
+      trendSource: trend.source,
       level: cand.level,
       confirmTf,
       confirmTime: c.time,
@@ -902,9 +1063,11 @@ function scanTier(
       slPrice,
       tp1Price,
       tp2Price,
+      tp3Price,
       slPips,
       tp1Pips: pips(entryPrice, tp1Price),
       tp2Pips: pips(entryPrice, tp2Price),
+      tp3Pips: pips(entryPrice, tp3Price),
       status,
       statusLabel,
       distancePips: dist,
@@ -913,13 +1076,14 @@ function scanTier(
       riskUscPer001: Math.round(slPips * 0.1 * 100) / 100,
       createdAt: closeTime,
     };
-    steps[2] = { ...steps[2], done: true, time: c.time };
-    steps[3] = { ...steps[3], done: true, time: closeTime };
-    return { ...base, steps, setup, stage: statusLabel, reason: setupType + ' @ ' + cand.level.origin + ' ' + L.toFixed(2) };
+    void setupType;
+    valid.push(setup);
+    if (valid.length >= 6) break;
   }
+  void steps;
 
   const stage = window.active ? 'Window TH aktif · menunggu confirmation' : 'Menunggu window TH / confirmation';
-  return {
+  return { valid, result: {
     ...base,
     setup: null,
     stage,
@@ -928,7 +1092,7 @@ function scanTier(
       (nearestLevel
         ? 'Belum ada body close ' + confirmTf + ' yang reject level. Level terdekat ' + nearestLevel.origin + ' ' + nearestLevel.price.toFixed(2) + '.'
         : 'Belum ada setup TH yang sah.'),
-  };
+  } };
 }
 
 /** Pick levels to draw: nearest N above and below price, preferring HTF. */
@@ -947,4 +1111,104 @@ export function chartLevels(result: ThScanResult, perSide = 3): SnrLevel[] {
     return chosen;
   };
   return [...pick(above), ...pick(below)];
+}
+
+/**
+ * Classify a confirmed setup into the CSC chart patterns:
+ *  - H1 BO + pullback to prior-hour SNR ("snr jam yg lama") with rejection close
+ *  - Conti Buy / Conti Sell: failed BO of HTF S/R, minor opposite break, 2nd move continuation
+ *  - Reversal structure RBS/SBR 2nd entry after BO pullback
+ *  - S→R (SBR) / R→S (RBS) step ladder retests along the trend
+ */
+function classifyCscSetup(
+  dir: ThDirection,
+  level: SnrLevel,
+  c: Candle,
+  closeTime: number,
+  index: number,
+  closed: Candle[],
+  candidates: Candidate[],
+  h1All: Candle[],
+  h1Closed: Candle[],
+  allLevels: SnrLevel[],
+  secondMove: boolean
+): { kind: CscSetupKind; label: string } {
+  const L = level.price;
+  const confirmHour = h1StartOf(c.time);
+  const lookbackStart = closeTime - 8 * TF_MS.H1;
+
+  // H1 BO in the setup direction within the last 8 hours, before this confirmation closed
+  let h1Bo: Candle | null = null;
+  for (let i = h1Closed.length - 1; i >= 0; i--) {
+    const h = h1Closed[i];
+    if (h.time < lookbackStart) break;
+    if (h.time + TF_MS.H1 > closeTime) continue;
+    if (dir === 'SELL' && h.close < h.open && h.open - h.close >= 3) { h1Bo = h; break; }
+    if (dir === 'BUY' && h.close > h.open && h.close - h.open >= 3) { h1Bo = h; break; }
+  }
+
+  // Prior-hour SNR: previous H1 candle's high (SELL) / low (BUY), or an HTF level touched in an earlier hour
+  const prevHour = h1All.find((h) => h.time === confirmHour - TF_MS.H1) ?? null;
+  const priorHourSnr = prevHour ? (dir === 'SELL' ? prevHour.high : prevHour.low) : null;
+  const nearPriorHour = priorHourSnr !== null && Math.abs(priorHourSnr - L) <= 1.5;
+  const levelFromEarlierHour = level.createdTime > 0 && h1StartOf(level.createdTime) < confirmHour;
+  const isOldHourSnr = nearPriorHour || (levelFromEarlierHour && (level.sourceTf === 'H1' || level.sourceTf === 'H4' || level.sourceTf === 'SESSION'));
+
+  const flipped = (dir === 'SELL' && level.role === 'SBR') || (dir === 'BUY' && level.role === 'RBS');
+  const earlierSame = candidates.filter((o) => o.direction === dir && o.index < index);
+  const isSecondEntry = secondMove || earlierSame.length > 0;
+
+  // Continuation: price failed to break the HTF S/R in trend direction before turning
+  let failedHtfBreak = false;
+  const htfLevels = allLevels.filter((l) => l.sourceTf === 'H1' || l.sourceTf === 'H4');
+  const recent = closed.slice(Math.max(0, index - 24), index + 1);
+  if (dir === 'SELL') {
+    const lows = htfLevels.filter((l) => l.price < L - 1).map((l) => l.price);
+    const support = lows.length ? Math.max(...lows) : null;
+    if (support !== null) {
+      const minLow = Math.min(...recent.map((x) => x.low));
+      failedHtfBreak = minLow <= support + 1.5 && minLow >= support - 0.5 && !recent.some((x) => x.close < support);
+    }
+  } else {
+    const highs = htfLevels.filter((l) => l.price > L + 1).map((l) => l.price);
+    const resistance = highs.length ? Math.min(...highs) : null;
+    if (resistance !== null) {
+      const maxHigh = Math.max(...recent.map((x) => x.high));
+      failedHtfBreak = maxHigh >= resistance - 1.5 && maxHigh <= resistance + 0.5 && !recent.some((x) => x.close > resistance);
+    }
+  }
+
+  const atXx00 = (() => {
+    const w = getThWindowForTime(closeTime) ?? getThWindowForTime(c.time);
+    return w?.minute === 0;
+  })();
+
+  if (h1Bo && isOldHourSnr && !isSecondEntry) {
+    return {
+      kind: 'H1_BO_PULLBACK_SNR_JAM_LAMA',
+      label: 'H1 BO + Pullback SNR Jam Lama' + (atXx00 ? ' (xx:00)' : '') + ' · Rejection ' + dir,
+    };
+  }
+  if (flipped && isSecondEntry) {
+    return {
+      kind: 'REVERSAL_RBS_SBR_2ND_ENTRY',
+      label: 'Reversal Structure ' + (dir === 'BUY' ? 'RBS' : 'SBR') + ' 2nd Entry' + (atXx00 ? ' (xx:00)' : ''),
+    };
+  }
+  if (failedHtfBreak || (isSecondEntry && !flipped)) {
+    return {
+      kind: 'CONTI_2ND_MOVE',
+      label: (dir === 'BUY' ? 'Conti Buy' : 'Conti Sell') + ' · 2nd Move Continuation' + (failedHtfBreak ? ' (gagal BO S/R HTF)' : ''),
+    };
+  }
+  if (flipped) {
+    return {
+      kind: 'STEP_LADDER_SBR_RBS',
+      label: dir === 'SELL' ? 'S→R (SBR) Step Ladder · Retest' : 'R→S (RBS) Step Ladder · Retest',
+    };
+  }
+  if (h1Bo && isOldHourSnr) {
+    return { kind: 'H1_BO_PULLBACK_SNR_JAM_LAMA', label: 'H1 BO + Pullback SNR Jam Lama · Rejection ' + dir };
+  }
+  return { kind: 'REJECTION_SNR', label: 'Rejection ' + (dir === 'SELL' ? 'Resistance' : 'Support') + ' · ' + level.origin };
 }

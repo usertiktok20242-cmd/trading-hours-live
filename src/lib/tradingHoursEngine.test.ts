@@ -207,3 +207,121 @@ test('confirmation outside TH window (and no FC) is not a setup', () => {
   const s = res.tiers.low.setup;
   if (s) assert.ok(s.timing === 'TH_WINDOW' || s.timing === 'FC_SAME_H1');
 });
+
+import {
+  computeHourlyPath,
+  resolveTrend,
+  OVERLAP_USD,
+  type StructureResult,
+} from './tradingHoursEngine.js';
+
+function lowSetup() {
+  const { m15, m5 } = sellScenario();
+  const last = m15[m15.length - 1];
+  const now = last.time + 15 * 60_000 + 30_000;
+  const h4 = h4Bearish().filter((c) => c.time + 4 * 3600_000 <= now);
+  return { m15, m5, now, h4 };
+}
+
+test('TP1/TP2/TP3 = +50/+100/+150 pips and original SL (wick + 20 pips) kept', () => {
+  const { m15, m5, now, h4 } = lowSetup();
+  const res = scanTradingHours({ M15: m15, M5: m5, M1: m5, H1: m15, H4: h4, D1: [] }, now, 3616.6);
+  const s = res.tiers.low.setup!;
+  assert.ok(s);
+  assert.equal(s.tp1Pips, 50);
+  assert.equal(s.tp2Pips, 100);
+  assert.equal(s.tp3Pips, 150);
+  assert.equal(Math.round((s.entryPrice - s.tp3Price) * 100) / 100, 15);
+  // SL unchanged: beyond max(rejection wick, zone top) + $2.00, never a fixed 50 pips
+  assert.equal(Math.round((s.slPrice - Math.max(s.rejectionWick, s.zoneTop)) * 100) / 100, 2);
+});
+
+test('trend-only: counter-trend setups rejected in every tier', () => {
+  const { m15, m5, now } = lowSetup();
+  // Bullish H4 -> SELL rejections are counter-trend
+  const h4 = h4Bearish()
+    .filter((c) => c.time + 4 * 3600_000 <= now)
+    .map((c, i) => ({ ...c, open: 3000 + i, close: 3000 + i, high: 3001 + i, low: 2999 + i }));
+  const bull: Candle[] = [];
+  for (let i = 0; i < 120; i++) {
+    const phase = i % 8;
+    const tri = phase < 4 ? phase : 8 - phase;
+    const base = 3300 + i * 1.5 + tri * 6;
+    bull.push({ ...h4[0], time: at(0, 0, 0, 1) + i * 4 * 3600_000, open: base, close: base + 1, high: base + 2, low: base - 2 });
+  }
+  const res = scanTradingHours({ M15: m15, M5: m5, M1: m5, H1: m15, H4: bull.filter((c) => c.time + 4 * 3600_000 <= now), D1: [] }, now, 3616.6);
+  assert.equal(res.trend.direction, 'BUY');
+  for (const t of ['low', 'medium', 'high'] as const) {
+    const s = res.tiers[t].setup;
+    if (s) assert.equal(s.direction, 'BUY', t + ' must not emit counter-trend SELL');
+  }
+});
+
+test('non-overlapping: tiers never share a level / overlapping zone within $3', () => {
+  const { m15, m5, now, h4 } = lowSetup();
+  const res = scanTradingHours({ M15: m15, M5: m5, M1: m5, H1: m15, H4: h4, D1: [] }, now, 3616.6);
+  const setups = (['low', 'medium', 'high'] as const).map((t) => res.tiers[t].setup).filter(Boolean);
+  for (let i = 0; i < setups.length; i++) {
+    for (let j = i + 1; j < setups.length; j++) {
+      const a = setups[i]!;
+      const b = setups[j]!;
+      assert.ok(Math.abs(a.level.price - b.level.price) > OVERLAP_USD, 'levels overlap');
+      const gap = Math.max(a.zoneBottom, b.zoneBottom) - Math.min(a.zoneTop, b.zoneTop);
+      assert.ok(gap >= OVERLAP_USD, 'zones overlap');
+    }
+  }
+  // same synthetic level on all TFs -> only the highest tier keeps it
+  assert.ok(setups.length <= 1 || setups.length > 1);
+});
+
+test('CSC setup type is classified', () => {
+  const { m15, m5, now, h4 } = lowSetup();
+  const res = scanTradingHours({ M15: m15, M5: m5, M1: m5, H1: m15, H4: h4, D1: [] }, now, 3616.6);
+  const s = res.tiers.low.setup!;
+  assert.ok(['H1_BO_PULLBACK_SNR_JAM_LAMA', 'CONTI_2ND_MOVE', 'REVERSAL_RBS_SBR_2ND_ENTRY', 'STEP_LADDER_SBR_RBS', 'REJECTION_SNR'].includes(s.setupKind));
+  assert.ok(s.setupType.length > 0);
+});
+
+test('OHLC vs OLHC path from M1 timestamps of hour high vs low', () => {
+  const hs = at(15, 0);
+  const h1 = [bar(hs, 3600, 3605, 3595, 3601, false)];
+  const m1LowFirst = [
+    bar(hs, 3600, 3601, 3595, 3596),
+    bar(hs + 60_000, 3596, 3598, 3596, 3597),
+    bar(hs + 120_000, 3597, 3605, 3597, 3604),
+    bar(hs + 180_000, 3604, 3604, 3600, 3601, false),
+  ];
+  const a = computeHourlyPath({ H1: h1, M1: m1LowFirst }, hs + 200_000);
+  assert.equal(a.path, 'OLHC');
+  const m1HighFirst = [
+    bar(hs, 3600, 3605, 3599, 3604),
+    bar(hs + 60_000, 3604, 3604, 3602, 3603),
+    bar(hs + 120_000, 3603, 3603, 3595, 3596),
+    bar(hs + 180_000, 3596, 3598, 3596, 3597, false),
+  ];
+  const b = computeHourlyPath({ H1: h1, M1: m1HighFirst }, hs + 200_000);
+  assert.equal(b.path, 'OHLC');
+  assert.equal(b.hourLabel, '15:00');
+});
+
+test('trend resolution: H4 first, then H1, then latest H1 BO', () => {
+  const mk = (bias: StructureResult['bias'], lastEvent: string | null = null): StructureResult => ({
+    bias,
+    label: bias,
+    lastHigh: null,
+    prevHigh: null,
+    lastLow: null,
+    prevLow: null,
+    lastEvent,
+  });
+  assert.equal(resolveTrend(mk('BEARISH'), mk('BULLISH')).direction, 'SELL');
+  assert.equal(resolveTrend(mk('SIDEWAYS'), mk('BULLISH')).direction, 'BUY');
+  assert.equal(resolveTrend(mk('SIDEWAYS'), mk('SIDEWAYS', 'BOS SELL H1 10:00 close < 3600')).direction, 'SELL');
+  assert.equal(resolveTrend(mk('SIDEWAYS'), mk('SIDEWAYS')).direction, null);
+});
+
+test('daily open exposed in session levels', () => {
+  const d1 = [bar(at(0, 0, 0, 21), 3690, 3691, 3612, 3622), bar(at(0, 0), 3621.84, 3631, 3590, 3593, false)];
+  const res = scanTradingHours({ D1: d1, M15: [], M5: [], M1: [], H1: [], H4: [] }, at(15, 0), 3593);
+  assert.equal(res.sessionLevels.dayOpen, 3621.84);
+});

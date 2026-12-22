@@ -986,7 +986,7 @@ function buildTelegramSetupMessage(setup: ThSetup): string {
     ``,
     `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} – ${f(setup.zoneTop)}`,
     `<b>SL:</b> ${f(setup.slPrice)} (${setup.slPips} pip · wick + 20p)`,
-    `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) · <b>TP2:</b> ${f(setup.tp2Price)} (+100p)`,
+    `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) · <b>TP2:</b> ${f(setup.tp2Price)} (+100p) · <b>TP3:</b> ${f(setup.tp3Price)} (+150p)`,
     `<b>Risiko:</b> ${setup.riskUscPer001.toFixed(2)} USC @ 0.01 lot`,
   ].join('\n');
 }
@@ -1069,7 +1069,7 @@ async function runBackgroundSetupScan(): Promise<void> {
       await broadcastWebPush(
         {
           title: `⏰ Trading Hours Live · ${setup.direction} (${setup.tierLabel})`,
-          body: `XAUUSD ${setup.setupType} · Entry ${setup.zoneBottom.toFixed(2)}–${setup.zoneTop.toFixed(2)} · SL ${setup.slPrice.toFixed(2)} · TP1 ${setup.tp1Price.toFixed(2)} · TP2 ${setup.tp2Price.toFixed(2)}`,
+          body: `XAUUSD ${setup.setupType} · Entry ${setup.zoneBottom.toFixed(2)}–${setup.zoneTop.toFixed(2)} · SL ${setup.slPrice.toFixed(2)} · TP1 ${setup.tp1Price.toFixed(2)} · TP2 ${setup.tp2Price.toFixed(2)} · TP3 ${setup.tp3Price.toFixed(2)}`,
           tag: setup.id,
           url: '/',
           instrument: 'XAU_USD',
@@ -1226,6 +1226,11 @@ function thStatusExtra() {
     tradingHours: {
       window: win,
       session: scan?.session ?? null,
+      trend: scan?.trend ?? null,
+      hourlyPath: scan?.hourlyPath ?? null,
+      dailyOpen: scan?.sessionLevels.dayOpen ?? null,
+      dailyHigh: scan?.sessionLevels.dayHigh ?? null,
+      dailyLow: scan?.sessionLevels.dayLow ?? null,
       h4Bias: scan?.h4.label ?? null,
       h1Bias: scan?.h1.label ?? null,
       tiers: scan
@@ -1244,6 +1249,7 @@ function thStatusExtra() {
                       sl: s.slPrice,
                       tp1: s.tp1Price,
                       tp2: s.tp2Price,
+                      tp3: s.tp3Price,
                     }
                   : { status: 'WAITING', stage: scan.tiers[t].stage, reason: scan.tiers[t].reason },
               ];

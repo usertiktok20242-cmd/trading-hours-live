@@ -293,7 +293,14 @@ function computeSessionLevels(data, nowMs) {
   const d1 = data.D1 ?? [];
   const prev = d1.length >= 2 ? d1[d1.length - 2] : null;
   const h1 = data.H1 ?? [];
+  const curDay = d1.length >= 1 ? d1[d1.length - 1] : null;
+  let dayOpen = curDay ? curDay.open : null;
+  if (dayOpen === null) {
+    const first = m15.find((c) => c.time >= dayStart);
+    dayOpen = first ? first.open : null;
+  }
   return {
+    dayOpen,
     asiaHigh,
     asiaLow,
     prevDayHigh: prev ? prev.high : null,
@@ -335,6 +342,74 @@ var TIER_CONFIG = {
     lookbackMs: 60 * 6e4
   }
 };
+var OVERLAP_USD = 3;
+function resolveTrend(h4, h1) {
+  let bias = "SIDEWAYS";
+  let source = "Tiada trend jelas (H4 & H1 sideways)";
+  if (h4.bias !== "SIDEWAYS") {
+    bias = h4.bias;
+    source = "Struktur H4 " + h4.label;
+  } else if (h1.bias !== "SIDEWAYS") {
+    bias = h1.bias;
+    source = "Struktur H1 " + h1.label + " (H4 sideways)";
+  } else if (h1.lastEvent) {
+    bias = h1.lastEvent.startsWith("BOS BUY") ? "BULLISH" : "BEARISH";
+    source = "BO H1 terkini: " + h1.lastEvent;
+  }
+  const direction = bias === "BULLISH" ? "BUY" : bias === "BEARISH" ? "SELL" : null;
+  const label = (bias === "BULLISH" ? "Trend BUY" : bias === "BEARISH" ? "Trend SELL" : "Sideways") + " \xB7 " + source;
+  return { bias, direction, source, label };
+}
+function computeHourlyPath(data, nowMs) {
+  const h1 = data.H1 ?? [];
+  const cur = h1[h1.length - 1];
+  const hourStart = cur ? cur.time : Math.floor(nowMs / TF_MS.H1) * TF_MS.H1;
+  let sourceTf = null;
+  let bars = (data.M1 ?? []).filter((c) => c.time >= hourStart && c.time < hourStart + TF_MS.H1);
+  if (bars.length > 0) sourceTf = "M1";
+  else {
+    bars = (data.M5 ?? []).filter((c) => c.time >= hourStart && c.time < hourStart + TF_MS.H1);
+    if (bars.length > 0) sourceTf = "M5";
+  }
+  const open = cur ? cur.open : bars[0]?.open ?? null;
+  let high = cur ? cur.high : null;
+  let low = cur ? cur.low : null;
+  let highTime = null;
+  let lowTime = null;
+  for (const b of bars) {
+    if (high === null || b.high > high) high = b.high;
+    if (low === null || b.low < low) low = b.low;
+  }
+  if (high !== null) {
+    const hb = bars.find((b) => b.high >= high - 1e-9);
+    highTime = hb ? hb.time : null;
+  }
+  if (low !== null) {
+    const lb = bars.find((b) => b.low <= low + 1e-9);
+    lowTime = lb ? lb.time : null;
+  }
+  let path2 = "UNDETERMINED";
+  if (highTime !== null && lowTime !== null && highTime !== lowTime) path2 = highTime < lowTime ? "OHLC" : "OLHC";
+  const close = cur ? cur.close : bars.length ? bars[bars.length - 1].close : null;
+  return {
+    hourLabel: formatMyt(hourStart),
+    path: path2,
+    pathLabel: path2 === "OHLC" ? "OHLC \xB7 Open \u2192 High \u2192 Low \u2192 Close (high dahulu)" : path2 === "OLHC" ? "OLHC \xB7 Open \u2192 Low \u2192 High \u2192 Close (low dahulu)" : "Belum jelas (high & low dalam candle sama)",
+    open,
+    high,
+    low,
+    close,
+    highTime,
+    lowTime,
+    sourceTf,
+    bullish: open !== null && close !== null ? close >= open : null
+  };
+}
+function overlaps(a, b) {
+  if (Math.abs(a.level.price - b.level.price) <= OVERLAP_USD) return true;
+  const gap = Math.max(a.zoneBottom, b.zoneBottom) - Math.min(a.zoneTop, b.zoneTop);
+  return gap < OVERLAP_USD;
+}
 var round2 = (n) => Math.round(n * 100) / 100;
 var pips = (a, b) => Math.round(Math.abs(a - b) / PIP);
 function buildLevels(data, nowMs, price, session) {
@@ -417,13 +492,31 @@ function scanTradingHours(data, nowMs, livePrice) {
     const last = cl[cl.length - 1];
     latestClosed[tf] = last ? { time: last.time, close: last.close } : null;
   }
+  const trend = resolveTrend(h4, h1);
+  const hourlyPath = computeHourlyPath(data, nowMs);
+  const h1All = data.H1 ?? [];
   const tiers = {};
+  const claimed = [];
   for (const tier of ["low", "medium", "high"]) {
-    tiers[tier] = scanTier(TIER_CONFIG[tier], data, levels, h4, nowMs, price, window, h1.bias);
+    const res = scanTier(TIER_CONFIG[tier], data, levels, h4, nowMs, price, window, trend, h1All, h1Closed);
+    const distinct = res.valid.find((s) => !claimed.some((c) => overlaps(c, s)));
+    if (distinct) {
+      claimed.push(distinct);
+      res.result.setup = distinct;
+      res.result.stage = distinct.statusLabel;
+      res.result.reason = distinct.setupType + " @ " + distinct.level.origin + " " + distinct.level.price.toFixed(2);
+      res.result.steps[2] = { ...res.result.steps[2], done: true, time: distinct.confirmTime };
+      res.result.steps[3] = { ...res.result.steps[3], done: true, time: distinct.confirmCloseTime };
+    } else if (res.valid.length > 0) {
+      const clash = claimed.find((c) => overlaps(c, res.valid[0]));
+      res.result.setup = null;
+      res.result.reason = "Setup " + res.valid[0].direction + " @ " + res.valid[0].level.price.toFixed(2) + " bertindih dengan setup " + (clash ? clash.tierLabel + " @ " + clash.level.price.toFixed(2) : "tahap lebih tinggi") + " (dalam $3.00) \u2014 tunggu setup berasingan.";
+    }
+    tiers[tier] = res.result;
   }
-  return { scannedAt: nowMs, price, h4, h1, m15, m5, window, session, sessionLevels, levels, tiers, latestClosed };
+  return { scannedAt: nowMs, price, h4, h1, m15, m5, window, session, sessionLevels, levels, tiers, latestClosed, trend, hourlyPath };
 }
-function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
+function scanTier(cfg, data, allLevels, h4, nowMs, price, window, trend, h1All, h1Closed) {
   const confirmTf = cfg.confirmTf;
   const closed = closedCandles(data[confirmTf], confirmTf, nowMs);
   const tierLevels = allLevels.filter((l) => cfg.levelTfs.includes(l.sourceTf));
@@ -435,8 +528,9 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     { label: "Timing window TH \xB15 min atau FC sah", done: window.active }
   ];
   const base = { tier: cfg.tier, tierLabel: cfg.label, subtitle: cfg.subtitle, steps, nearestLevel };
+  const valid = [];
   if (closed.length < 5 || tierLevels.length === 0) {
-    return { ...base, setup: null, stage: "Menunggu data", reason: "Data candle / level SNR belum mencukupi." };
+    return { result: { ...base, setup: null, stage: "Menunggu data", reason: "Data candle / level SNR belum mencukupi." }, valid };
   }
   const candidates = detectConfirmations(closed, tierLevels, nowMs - cfg.lookbackMs);
   candidates.sort((a, b) => b.index - a.index || Math.abs(a.level.price - price) - Math.abs(b.level.price - price));
@@ -446,10 +540,9 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     const c = cand.candle;
     const closeTime = c.time + TF_MS[confirmTf];
     const dir = cand.direction;
-    const dirBias = h4.bias !== "SIDEWAYS" ? h4.bias : h1Bias;
-    const aligned = dir === "BUY" && dirBias === "BULLISH" || dir === "SELL" && dirBias === "BEARISH";
-    if (cfg.requireH4Alignment && !aligned) {
-      lastRejectReason = "Confirmation " + dir + " " + formatMyt(c.time) + " tidak selaras arah H4 (" + h4.label + ").";
+    const aligned = trend.direction !== null && dir === trend.direction;
+    if (!aligned) {
+      lastRejectReason = trend.direction === null ? "Tiada trend HTF jelas \u2014 setup " + dir + " " + formatMyt(c.time) + " tidak diambil (setup ikut trend sahaja)." : "Confirmation " + dir + " " + formatMyt(c.time) + " lawan trend (" + trend.label + ") \u2014 ditolak.";
       continue;
     }
     const thWin = getThWindowForTime(closeTime) ?? getThWindowForTime(c.time);
@@ -479,6 +572,7 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     const slPrice = dir === "BUY" ? round2(Math.min(wick, zoneBottom) - 2) : round2(Math.max(wick, zoneTop) + 2);
     const tp1Price = dir === "BUY" ? round2(entryPrice + 5) : round2(entryPrice - 5);
     const tp2Price = dir === "BUY" ? round2(entryPrice + 10) : round2(entryPrice - 10);
+    const tp3Price = dir === "BUY" ? round2(entryPrice + 15) : round2(entryPrice - 15);
     let invalid = false;
     for (const m of m15Closed) {
       if (m.time + TF_MS.M15 <= closeTime) continue;
@@ -494,16 +588,19 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     let touched = false;
     let tp1 = false;
     let tp2 = false;
+    let tp3 = false;
     for (let k = cand.index + 1; k < closed.length; k++) {
       const x = closed[k];
       if (dir === "SELL") {
         if (x.high >= zoneBottom) touched = true;
         if (touched && x.low <= tp1Price) tp1 = true;
         if (touched && x.low <= tp2Price) tp2 = true;
+        if (touched && x.low <= tp3Price) tp3 = true;
       } else {
         if (x.low <= zoneTop) touched = true;
         if (touched && x.high >= tp1Price) tp1 = true;
         if (touched && x.high >= tp2Price) tp2 = true;
+        if (touched && x.high >= tp3Price) tp3 = true;
       }
     }
     const inZone = price >= zoneBottom && price <= zoneTop;
@@ -511,8 +608,9 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     if (dir === "BUY" && price <= zoneTop) touched = true;
     if (touched && (dir === "SELL" && price <= tp1Price || dir === "BUY" && price >= tp1Price)) tp1 = true;
     if (touched && (dir === "SELL" && price <= tp2Price || dir === "BUY" && price >= tp2Price)) tp2 = true;
-    if (tp2) {
-      lastRejectReason = "Setup " + dir + " " + formatMyt(c.time) + " sudah selesai (TP2).";
+    if (touched && (dir === "SELL" && price <= tp3Price || dir === "BUY" && price >= tp3Price)) tp3 = true;
+    if (tp3) {
+      lastRejectReason = "Setup " + dir + " " + formatMyt(c.time) + " sudah selesai (TP3).";
       continue;
     }
     if (!touched) {
@@ -529,9 +627,12 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     }
     let status = "ACTIVE";
     let statusLabel = "AKTIF \xB7 tunggu pullback ke kawasan entry";
-    if (tp1) {
+    if (tp2) {
+      status = "TP2";
+      statusLabel = "TP2 dicapai \xB7 baki ke TP3";
+    } else if (tp1) {
       status = "TP1";
-      statusLabel = "TP1 dicapai \xB7 baki ke TP2, alih SL ke BE+10 pips";
+      statusLabel = "TP1 dicapai \xB7 baki ke TP2/TP3, alih SL ke BE+10 pips";
     } else if (inZone) {
       status = "IN_ZONE";
       statusLabel = "HARGA DALAM KAWASAN ENTRY";
@@ -541,12 +642,15 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
     }
     const dist = inZone ? 0 : dir === "SELL" ? pips(price, zoneBottom) : pips(price, zoneTop);
     const slPips = pips(dir === "SELL" ? zoneTop : zoneBottom, slPrice);
+    const cls = classifyCscSetup(dir, cand.level, c, closeTime, cand.index, closed, candidates, h1All, h1Closed, allLevels, secondMovement || earlier.length > 0);
     const setup = {
       id: "TH-" + cfg.tier.toUpperCase() + "-" + dir + "-" + confirmTf + "-" + c.time + "-" + L.toFixed(2),
       tier: cfg.tier,
       tierLabel: cfg.label,
       direction: dir,
-      setupType,
+      setupType: cls.label,
+      setupKind: cls.kind,
+      trendSource: trend.source,
       level: cand.level,
       confirmTf,
       confirmTime: c.time,
@@ -562,9 +666,11 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
       slPrice,
       tp1Price,
       tp2Price,
+      tp3Price,
       slPips,
       tp1Pips: pips(entryPrice, tp1Price),
       tp2Pips: pips(entryPrice, tp2Price),
+      tp3Pips: pips(entryPrice, tp3Price),
       status,
       statusLabel,
       distancePips: dist,
@@ -573,17 +679,18 @@ function scanTier(cfg, data, allLevels, h4, nowMs, price, window, h1Bias) {
       riskUscPer001: Math.round(slPips * 0.1 * 100) / 100,
       createdAt: closeTime
     };
-    steps[2] = { ...steps[2], done: true, time: c.time };
-    steps[3] = { ...steps[3], done: true, time: closeTime };
-    return { ...base, steps, setup, stage: statusLabel, reason: setupType + " @ " + cand.level.origin + " " + L.toFixed(2) };
+    void setupType;
+    valid.push(setup);
+    if (valid.length >= 6) break;
   }
+  void steps;
   const stage = window.active ? "Window TH aktif \xB7 menunggu confirmation" : "Menunggu window TH / confirmation";
-  return {
+  return { valid, result: {
     ...base,
     setup: null,
     stage,
     reason: lastRejectReason || (nearestLevel ? "Belum ada body close " + confirmTf + " yang reject level. Level terdekat " + nearestLevel.origin + " " + nearestLevel.price.toFixed(2) + "." : "Belum ada setup TH yang sah.")
-  };
+  } };
 }
 function chartLevels(result, perSide = 3) {
   const rank = (l) => l.sourceTf === "H4" ? 0 : l.sourceTf === "H1" ? 1 : l.sourceTf === "SESSION" ? 2 : l.sourceTf === "M15" ? 3 : 4;
@@ -600,6 +707,83 @@ function chartLevels(result, perSide = 3) {
     return chosen;
   };
   return [...pick(above), ...pick(below)];
+}
+function classifyCscSetup(dir, level, c, closeTime, index, closed, candidates, h1All, h1Closed, allLevels, secondMove) {
+  const L = level.price;
+  const confirmHour = h1StartOf(c.time);
+  const lookbackStart = closeTime - 8 * TF_MS.H1;
+  let h1Bo = null;
+  for (let i = h1Closed.length - 1; i >= 0; i--) {
+    const h = h1Closed[i];
+    if (h.time < lookbackStart) break;
+    if (h.time + TF_MS.H1 > closeTime) continue;
+    if (dir === "SELL" && h.close < h.open && h.open - h.close >= 3) {
+      h1Bo = h;
+      break;
+    }
+    if (dir === "BUY" && h.close > h.open && h.close - h.open >= 3) {
+      h1Bo = h;
+      break;
+    }
+  }
+  const prevHour = h1All.find((h) => h.time === confirmHour - TF_MS.H1) ?? null;
+  const priorHourSnr = prevHour ? dir === "SELL" ? prevHour.high : prevHour.low : null;
+  const nearPriorHour = priorHourSnr !== null && Math.abs(priorHourSnr - L) <= 1.5;
+  const levelFromEarlierHour = level.createdTime > 0 && h1StartOf(level.createdTime) < confirmHour;
+  const isOldHourSnr = nearPriorHour || levelFromEarlierHour && (level.sourceTf === "H1" || level.sourceTf === "H4" || level.sourceTf === "SESSION");
+  const flipped = dir === "SELL" && level.role === "SBR" || dir === "BUY" && level.role === "RBS";
+  const earlierSame = candidates.filter((o) => o.direction === dir && o.index < index);
+  const isSecondEntry = secondMove || earlierSame.length > 0;
+  let failedHtfBreak = false;
+  const htfLevels = allLevels.filter((l) => l.sourceTf === "H1" || l.sourceTf === "H4");
+  const recent = closed.slice(Math.max(0, index - 24), index + 1);
+  if (dir === "SELL") {
+    const lows = htfLevels.filter((l) => l.price < L - 1).map((l) => l.price);
+    const support = lows.length ? Math.max(...lows) : null;
+    if (support !== null) {
+      const minLow = Math.min(...recent.map((x) => x.low));
+      failedHtfBreak = minLow <= support + 1.5 && minLow >= support - 0.5 && !recent.some((x) => x.close < support);
+    }
+  } else {
+    const highs = htfLevels.filter((l) => l.price > L + 1).map((l) => l.price);
+    const resistance = highs.length ? Math.min(...highs) : null;
+    if (resistance !== null) {
+      const maxHigh = Math.max(...recent.map((x) => x.high));
+      failedHtfBreak = maxHigh >= resistance - 1.5 && maxHigh <= resistance + 0.5 && !recent.some((x) => x.close > resistance);
+    }
+  }
+  const atXx00 = (() => {
+    const w = getThWindowForTime(closeTime) ?? getThWindowForTime(c.time);
+    return w?.minute === 0;
+  })();
+  if (h1Bo && isOldHourSnr && !isSecondEntry) {
+    return {
+      kind: "H1_BO_PULLBACK_SNR_JAM_LAMA",
+      label: "H1 BO + Pullback SNR Jam Lama" + (atXx00 ? " (xx:00)" : "") + " \xB7 Rejection " + dir
+    };
+  }
+  if (flipped && isSecondEntry) {
+    return {
+      kind: "REVERSAL_RBS_SBR_2ND_ENTRY",
+      label: "Reversal Structure " + (dir === "BUY" ? "RBS" : "SBR") + " 2nd Entry" + (atXx00 ? " (xx:00)" : "")
+    };
+  }
+  if (failedHtfBreak || isSecondEntry && !flipped) {
+    return {
+      kind: "CONTI_2ND_MOVE",
+      label: (dir === "BUY" ? "Conti Buy" : "Conti Sell") + " \xB7 2nd Move Continuation" + (failedHtfBreak ? " (gagal BO S/R HTF)" : "")
+    };
+  }
+  if (flipped) {
+    return {
+      kind: "STEP_LADDER_SBR_RBS",
+      label: dir === "SELL" ? "S\u2192R (SBR) Step Ladder \xB7 Retest" : "R\u2192S (RBS) Step Ladder \xB7 Retest"
+    };
+  }
+  if (h1Bo && isOldHourSnr) {
+    return { kind: "H1_BO_PULLBACK_SNR_JAM_LAMA", label: "H1 BO + Pullback SNR Jam Lama \xB7 Rejection " + dir };
+  }
+  return { kind: "REJECTION_SNR", label: "Rejection " + (dir === "SELL" ? "Resistance" : "Support") + " \xB7 " + level.origin };
 }
 
 // server.ts
@@ -1347,7 +1531,7 @@ function buildTelegramSetupMessage(setup) {
     ``,
     `<b>Kawasan Entry:</b> ${f(setup.zoneBottom)} \u2013 ${f(setup.zoneTop)}`,
     `<b>SL:</b> ${f(setup.slPrice)} (${setup.slPips} pip \xB7 wick + 20p)`,
-    `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) \xB7 <b>TP2:</b> ${f(setup.tp2Price)} (+100p)`,
+    `<b>TP1:</b> ${f(setup.tp1Price)} (+50p) \xB7 <b>TP2:</b> ${f(setup.tp2Price)} (+100p) \xB7 <b>TP3:</b> ${f(setup.tp3Price)} (+150p)`,
     `<b>Risiko:</b> ${setup.riskUscPer001.toFixed(2)} USC @ 0.01 lot`
   ].join("\n");
 }
@@ -1423,7 +1607,7 @@ async function runBackgroundSetupScan() {
       await broadcastWebPush(
         {
           title: `\u23F0 Trading Hours Live \xB7 ${setup.direction} (${setup.tierLabel})`,
-          body: `XAUUSD ${setup.setupType} \xB7 Entry ${setup.zoneBottom.toFixed(2)}\u2013${setup.zoneTop.toFixed(2)} \xB7 SL ${setup.slPrice.toFixed(2)} \xB7 TP1 ${setup.tp1Price.toFixed(2)} \xB7 TP2 ${setup.tp2Price.toFixed(2)}`,
+          body: `XAUUSD ${setup.setupType} \xB7 Entry ${setup.zoneBottom.toFixed(2)}\u2013${setup.zoneTop.toFixed(2)} \xB7 SL ${setup.slPrice.toFixed(2)} \xB7 TP1 ${setup.tp1Price.toFixed(2)} \xB7 TP2 ${setup.tp2Price.toFixed(2)} \xB7 TP3 ${setup.tp3Price.toFixed(2)}`,
           tag: setup.id,
           url: "/",
           instrument: "XAU_USD",
@@ -1553,6 +1737,11 @@ function thStatusExtra() {
     tradingHours: {
       window: win,
       session: scan?.session ?? null,
+      trend: scan?.trend ?? null,
+      hourlyPath: scan?.hourlyPath ?? null,
+      dailyOpen: scan?.sessionLevels.dayOpen ?? null,
+      dailyHigh: scan?.sessionLevels.dayHigh ?? null,
+      dailyLow: scan?.sessionLevels.dayLow ?? null,
       h4Bias: scan?.h4.label ?? null,
       h1Bias: scan?.h1.label ?? null,
       tiers: scan ? Object.fromEntries(
@@ -1568,7 +1757,8 @@ function thStatusExtra() {
               zone: [s.zoneBottom, s.zoneTop],
               sl: s.slPrice,
               tp1: s.tp1Price,
-              tp2: s.tp2Price
+              tp2: s.tp2Price,
+              tp3: s.tp3Price
             } : { status: "WAITING", stage: scan.tiers[t].stage, reason: scan.tiers[t].reason }
           ];
         })

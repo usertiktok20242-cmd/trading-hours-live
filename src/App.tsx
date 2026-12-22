@@ -285,7 +285,11 @@ export default function App() {
               <dl className="mt-2 grid grid-cols-2 gap-y-1.5">
                 <dt className="text-[#64748B]">Sesi semasa</dt><dd className="font-medium">{scan.session.currentSession}</dd>
                 <dt className="text-[#64748B]">Musim</dt><dd>{scan.session.seasonLabel}</dd>
+                <dt className="text-[#64748B]">Trend aktif</dt><dd className="font-medium">{scan.trend.label}</dd>
                 <dt className="text-[#64748B]">Arah H4</dt><dd className="font-medium">{scan.h4.label}</dd>
+                <dt className="text-[#64748B]">H1 {scan.hourlyPath.hourLabel} path</dt><dd className="font-medium" data-testid="hourly-path">{scan.hourlyPath.pathLabel}{scan.hourlyPath.sourceTf ? ` · ${scan.hourlyPath.sourceTf}` : ''}</dd>
+                <dt className="text-[#64748B]">Daily Open</dt><dd className="font-mono" data-testid="daily-open">{scan.sessionLevels.dayOpen?.toFixed(2) ?? '—'}</dd>
+                <dt className="text-[#64748B]">Daily H / L</dt><dd className="font-mono">{scan.sessionLevels.dayHigh?.toFixed(2) ?? '—'} / {scan.sessionLevels.dayLow?.toFixed(2) ?? '—'}</dd>
                 <dt className="text-[#64748B]">Struktur H1</dt><dd>{scan.h1.label}</dd>
                 <dt className="text-[#64748B]">M15 / M5</dt><dd>{scan.m15.label} / {scan.m5.label}</dd>
                 <dt className="text-[#64748B]">Asia H / L</dt><dd className="font-mono">{scan.sessionLevels.asiaHigh?.toFixed(2) ?? '—'} / {scan.sessionLevels.asiaLow?.toFixed(2) ?? '—'}</dd>
@@ -346,16 +350,16 @@ export default function App() {
                   </div>
                   {s ? (
                     <>
-                      <div className="mt-2 text-[11px] text-[#475569]">{s.setupType} · {s.level.origin} <span className="font-mono">{s.level.price.toFixed(2)}</span></div>
+                      <div className="mt-2 text-[11px] text-[#475569]"><span className="font-medium text-[#0F172A]">{s.setupType}</span> · {s.level.origin} <span className="font-mono">{s.level.price.toFixed(2)}</span></div>
                       <div className="mt-1 text-[11px] font-medium text-[#1E3A8A]">{s.statusLabel}</div>
                       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-[#F1F5F9] pt-3 font-mono text-xs tabular-nums">
                         <div><dt className="font-sans text-[11px] text-[#64748B]">Kawasan Entry</dt><dd className="font-semibold text-[#1E3A8A]">{s.zoneBottom.toFixed(2)} – {s.zoneTop.toFixed(2)}</dd></div>
                         <div><dt className="font-sans text-[11px] text-[#64748B]">Jarak live</dt><dd>{s.inZone ? 'Dalam kawasan' : `${s.distancePips} pip`}</dd></div>
                         <div><dt className="font-sans text-[11px] text-[#B91C1C]">Stop Loss</dt><dd className="font-semibold text-[#B91C1C]">{s.slPrice.toFixed(2)} ({s.slPips}p)</dd></div>
-                        <div><dt className="font-sans text-[11px] text-[#15803D]">TP1 / TP2</dt><dd className="font-semibold text-[#15803D]">{s.tp1Price.toFixed(2)} / {s.tp2Price.toFixed(2)}</dd></div>
+                        <div><dt className="font-sans text-[11px] text-[#15803D]">TP1 / TP2 / TP3</dt><dd className="font-semibold text-[#15803D]">{s.tp1Price.toFixed(2)} / {s.tp2Price.toFixed(2)} / {s.tp3Price.toFixed(2)}</dd></div>
                         <div><dt className="font-sans text-[11px] text-[#64748B]">Confirmation</dt><dd>{s.confirmLabel}</dd></div>
                         <div><dt className="font-sans text-[11px] text-[#64748B]">Timing</dt><dd>{s.thWindowLabel}</dd></div>
-                        <div className="col-span-2"><dt className="font-sans text-[11px] text-[#64748B]">Risiko @ {lotSize.toFixed(2)} lot (0.01 lot = 1 USC / $1)</dt><dd className="text-[#B91C1C]">-{(s.riskUscPer001 * mult).toFixed(2)} USC · H4 {s.h4Aligned ? 'selaras' : 'tidak selaras'}</dd></div>
+                        <div className="col-span-2"><dt className="font-sans text-[11px] text-[#64748B]">Risiko @ {lotSize.toFixed(2)} lot (0.01 lot = 1 USC / $1)</dt><dd className="text-[#B91C1C]">-{(s.riskUscPer001 * mult).toFixed(2)} USC · Ikut trend ✓</dd></div>
                       </dl>
                     </>
                   ) : (

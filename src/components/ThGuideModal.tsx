@@ -61,9 +61,21 @@ export function ThGuideModal({ open, onClose }: ThGuideModalProps) {
           <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-[#334155]">
             <li>Kawasan entry kecil 3–5 dolar sekitar level SNR / RBS / SBR — bukan mid-range.</li>
             <li>SL = seberang wick rejection + 20 pips ($2.00).</li>
-            <li>TP1 +50 pips ($5.00) · TP2 +100 pips ($10.00). Selepas TP1, alih baki ke BE+10 pips.</li>
+            <li>TP1 +50 pips ($5.00) · TP2 +100 pips ($10.00) · TP3 +150 pips ($15.00). Selepas TP1, alih baki ke BE+10 pips.</li>
             <li>Setup gagal hanya bila <b>body close M15</b> di seberang level. Break M5 sahaja belum invalid.</li>
             <li>Plan rasmi: layer 0.05, maks 20 layer (12 TP1 / 8 TP2). App kira risiko ikut 0.01 lot = 1 USC setiap $1.00.</li>
+          </ul>
+        </section>
+
+        <section className="mt-4">
+          <h3 className="text-sm font-semibold text-[#0F172A]">Jenis setup CSC (carta user)</h3>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-[#334155]">
+            <li><b>H1 BO + Pullback SNR Jam Lama</b> — H1 BO, harga pullback ke SNR jam sebelumnya pada xx:00 / window TH, candle close rejection.</li>
+            <li><b>Conti Buy / Conti Sell (2nd Move)</b> — gagal BO support/resistance H1, pecah level kecil lawan, pullback 2nd move untuk continuation.</li>
+            <li><b>Reversal Structure RBS/SBR 2nd Entry</b> — selepas BO, pullback ke RBS/SBR H1 terdekat pada xx:00 + entry ke-2 struktur reversal LTF.</li>
+            <li><b>S→R (SBR) / R→S (RBS) Step Ladder</b> — retest bertingkat ikut trend.</li>
+            <li><b>Setup ikut trend sahaja</b> (H4, atau H1 bila H4 sideways) · <b>setup tidak bertindih</b> antara tahap risiko (jarak level/zon ≥ $3.00).</li>
+            <li><b>OHLC / OLHC</b> — laluan candle H1 semasa dikira dari masa high vs low pada M1.</li>
           </ul>
         </section>
 

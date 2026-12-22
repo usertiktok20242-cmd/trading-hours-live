@@ -22,7 +22,7 @@ export function ThCandleChart({ candles, timeframe, levels, overlays, selectedTi
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ w: 800, h: 420 });
-  const [visible, setVisible] = useState(90);
+  const [visible, setVisible] = useState(300);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -71,7 +71,7 @@ export function ThCandleChart({ candles, timeframe, levels, overlays, selectedTi
     }
     if (selected) {
       const span = hi - lo;
-      for (const p of [selected.setup.slPrice, selected.setup.tp1Price, selected.setup.tp2Price]) {
+      for (const p of [selected.setup.slPrice, selected.setup.tp1Price, selected.setup.tp2Price, selected.setup.tp3Price]) {
         if (p < hi + span * 0.6 && p > lo - span * 0.6) {
           hi = Math.max(hi, p);
           lo = Math.min(lo, p);
@@ -101,12 +101,33 @@ export function ThCandleChart({ candles, timeframe, levels, overlays, selectedTi
       ctx.fillText(p.toFixed(2), plotW + 6, yy);
     }
 
+    // Hour separators (light) + DAILY Period Separators at 00:00 MYT (MT5 "Show Period Separators")
+    const mytDay = (ms: number) => Math.floor((ms + 8 * 3600_000) / 86_400_000);
     for (let i = 0; i < data.length; i++) {
-      const t = data[i].time + 8 * 3600_000;
-      const d = new Date(t);
-      const isSep = timeframe === 'H4' || timeframe === 'H1' ? d.getUTCHours() === 0 : d.getUTCMinutes() === 0;
+      const d = new Date(data[i].time + 8 * 3600_000);
+      const newDay = i > 0 && mytDay(data[i].time) !== mytDay(data[i - 1].time);
+      const x = i * slot + slot / 2;
+      if (newDay) {
+        ctx.strokeStyle = '#64748B';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(x, padTop);
+        ctx.lineTo(x, padTop + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.lineWidth = 1;
+        const dd = String(d.getUTCDate()).padStart(2, '0');
+        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+        ctx.fillStyle = '#334155';
+        ctx.font = 'bold 10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(dd + '/' + mm, x + 3, padTop + 6);
+        ctx.font = '10px "JetBrains Mono", monospace';
+        continue;
+      }
+      const isSep = timeframe === 'H4' || timeframe === 'H1' ? false : d.getUTCMinutes() === 0;
       if (isSep) {
-        const x = i * slot + slot / 2;
         ctx.strokeStyle = '#E2E8F0';
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
@@ -202,6 +223,7 @@ export function ThCandleChart({ candles, timeframe, levels, overlays, selectedTi
       badge(s.slPrice, 'SL ' + s.slPrice.toFixed(2), '#B91C1C');
       badge(s.tp1Price, 'TP1 ' + s.tp1Price.toFixed(2), '#15803D');
       badge(s.tp2Price, 'TP2 ' + s.tp2Price.toFixed(2), '#166534');
+      badge(s.tp3Price, 'TP3 ' + s.tp3Price.toFixed(2), '#14532D');
     }
     const lp = livePrice ?? data[data.length - 1].close;
     if (lp <= hi && lp >= lo) {
@@ -223,9 +245,9 @@ export function ThCandleChart({ candles, timeframe, levels, overlays, selectedTi
   return (
     <div className="rounded-lg border border-[#E2E8F0] bg-white">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F1F5F9] px-3 py-2 text-xs text-[#64748B]">
-        <span>Carta {timeframe} · OANDA:XAUUSD · merah = Resistance, biru = Support · kotak = kawasan entry</span>
+        <span>Carta {timeframe} · OANDA:XAUUSD · merah = Resistance, biru = Support · kotak = kawasan entry · garis putus kelabu tebal = Daily Separator 00:00 MYT</span>
         <div className="inline-flex rounded-md border border-[#E2E8F0] p-0.5">
-          {[50, 90, 150].map((n) => (
+          {[90, 160, 300].map((n) => (
             <button
               key={n}
               type="button"
